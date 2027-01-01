@@ -1,4 +1,5 @@
 #include <QtTest/QtTest>
+#include <QDir>
 #include <QTemporaryDir>
 #include <QFile>
 
@@ -57,13 +58,14 @@ void TestAutoRules::folderScopedMatch()
 {
     SfAutoRule r;
     r.name = QStringLiteral("下載區");
-    r.folder = QStringLiteral("/ws/Downloads");
+    const QString ws = QDir::rootPath() + QStringLiteral("ws"); // "/ws", or "C:/ws" on Windows
+    r.folder = ws + QStringLiteral("/Downloads");
     r.actionParam = QStringLiteral("待整理");
-    QVERIFY(SfAutoRuleEngine::ruleMatchesFile(r, QStringLiteral("/ws/Downloads/a.txt")));
-    QVERIFY(SfAutoRuleEngine::ruleMatchesFile(r, QStringLiteral("/ws/Downloads/sub/b.txt")));
-    QVERIFY(!SfAutoRuleEngine::ruleMatchesFile(r, QStringLiteral("/ws/Other/a.txt")));
+    QVERIFY(SfAutoRuleEngine::ruleMatchesFile(r, ws + QStringLiteral("/Downloads/a.txt")));
+    QVERIFY(SfAutoRuleEngine::ruleMatchesFile(r, ws + QStringLiteral("/Downloads/sub/b.txt")));
+    QVERIFY(!SfAutoRuleEngine::ruleMatchesFile(r, ws + QStringLiteral("/Other/a.txt")));
     // Prefix must respect path boundaries.
-    QVERIFY(!SfAutoRuleEngine::ruleMatchesFile(r, QStringLiteral("/ws/DownloadsBackup/a.txt")));
+    QVERIFY(!SfAutoRuleEngine::ruleMatchesFile(r, ws + QStringLiteral("/DownloadsBackup/a.txt")));
 }
 
 void TestAutoRules::disabledRuleNeverMatches()

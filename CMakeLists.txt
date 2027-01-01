@@ -153,7 +153,7 @@ if (Qt6Test_FOUND)
     function(sfo_add_test name)
         add_executable(${name} tests/${name}.cpp)
         target_link_libraries(${name} PRIVATE sfo_core Qt6::Test)
-        add_test(NAME ${name} COMMAND ${name})
+        add_test(NAME ${name} COMMAND ${name} -o -,txt) # Windows prints nothing without -o
     endfunction()
 
     sfo_add_test(test_tagmanager)
