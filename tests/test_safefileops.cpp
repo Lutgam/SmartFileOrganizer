@@ -15,6 +15,8 @@ private slots:
     void duplicates_oneCopyAlwaysRemains();
     void duplicates_staleHashIsRefused();
     void duplicates_symlinkIsNotACopy();
+    void duplicates_twoSpellingsAreOneFile();
+    void duplicates_ungroupedIdenticalFiles();
     void journal_survivesTornLastLine();
     void journal_readsVersion1();
 
@@ -89,6 +91,26 @@ void TestSafeFileOps::duplicates_symlinkIsNotACopy()
     const QMap<QString, QSet<QString>> groups{{SafeFileOps::fileSha256(a), {a, link}}};
     QCOMPARE(SafeFileOps::checkDuplicateSelection({a}, groups).refused, QStringList{a});
 #endif
+}
+
+void TestSafeFileOps::duplicates_twoSpellingsAreOneFile()
+{
+    const QString upper = write(QStringLiteral("Report.txt"), "only copy");
+    const QString lower = m_dir->filePath(QStringLiteral("report.txt"));
+    if (!QFile::exists(lower))
+        QSKIP("case-sensitive file system");
+    const QMap<QString, QSet<QString>> groups{{SafeFileOps::fileSha256(upper), {upper, lower}}};
+    QCOMPARE(SafeFileOps::checkDuplicateSelection({upper}, groups).refused, QStringList{upper});
+}
+
+void TestSafeFileOps::duplicates_ungroupedIdenticalFiles()
+{
+    const QString a = write(QStringLiteral("a.txt"), "same");
+    const QString b = write(QStringLiteral("b.txt"), "same");
+    const QString other = write(QStringLiteral("c.txt"), "different");
+    const auto check = SafeFileOps::checkDuplicateSelection({a, b, other}, {});
+    QCOMPARE(check.refused, (QStringList{a, b}));
+    QCOMPARE(check.removable, QStringList{other});
 }
 
 void TestSafeFileOps::journal_survivesTornLastLine()

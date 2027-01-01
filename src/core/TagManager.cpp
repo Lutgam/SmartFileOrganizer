@@ -15,6 +15,7 @@
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
+#include <QThread>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -31,26 +32,34 @@ const QRegularExpression &aiPrefixStripRegex()
     return re;
 }
 
-/// Parses a JSON file into \a out. A file that exists but cannot be parsed is renamed
-/// aside, because the next save would otherwise replace the user's tags with nothing.
-bool readJsonFile(const QString &path, nlohmann::json *out)
+enum class JsonRead { Missing, Ok, Unreadable };
+
+/// Parses a JSON file into \a out. A damaged file is renamed aside and reported as Missing,
+/// because the next save would otherwise replace the user's tags with nothing. Unreadable
+/// means the file is still there but could not be opened; it must not be overwritten.
+JsonRead readJsonFile(const QString &path, nlohmann::json::value_t expected, nlohmann::json *out)
 {
     QFile f(path);
     if (!f.exists())
-        return false;
-    if (!f.open(QIODevice::ReadOnly)) {
-        qWarning() << "Cannot open" << path << f.errorString();
-        return false;
+        return JsonRead::Missing;
+    // Virus scanners and sync clients can hold the file for a moment.
+    for (int attempt = 0; !f.open(QIODevice::ReadOnly); ++attempt) {
+        if (attempt == 5) {
+            qWarning() << "Cannot open" << path << f.errorString();
+            return JsonRead::Unreadable;
+        }
+        QThread::msleep(50);
     }
     const QByteArray bytes = f.readAll();
     f.close();
     *out = nlohmann::json::parse(bytes.constBegin(), bytes.constEnd(), nullptr, /*allow_exceptions=*/false);
-    if (!out->is_discarded())
-        return true;
+    if (out->type() == expected)
+        return JsonRead::Ok;
     const QString aside = path + QStringLiteral(".corrupt-")
                           + QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"));
-    qWarning() << "Unreadable JSON, keeping a copy at" << aside << "renamed:" << QFile::rename(path, aside);
-    return false;
+    const bool kept = QFile::rename(path, aside);
+    qWarning() << "Damaged JSON file" << path << "kept as" << aside << kept;
+    return kept ? JsonRead::Missing : JsonRead::Unreadable;
 }
 
 /// Atomic replace: a crash or full disk leaves the previous file intact.
@@ -225,8 +234,10 @@ void TagManager::loadTags(const std::string& directory) {
 
     try {
         nlohmann::json root;
-        if (!readJsonFile(QString::fromStdString(metadataFile), &root)) return;
-        if (!root.is_object()) return;
+        const JsonRead state = readJsonFile(QString::fromStdString(metadataFile),
+                                            nlohmann::json::value_t::object, &root);
+        m_metadataWritable = state != JsonRead::Unreadable;
+        if (state != JsonRead::Ok) return;
 
         const bool isV2 = root.contains("schema_version") && root["schema_version"].is_number_integer()
                           && root["schema_version"].get<int>() == 2 && root.contains("files")
@@ -337,7 +348,8 @@ void TagManager::saveTags() {
         }
         root["tag_parents"] = tp;
 
-        writeFileAtomically(QString::fromStdString(metadataFile), root.dump(4));
+        if (m_metadataWritable)
+            writeFileAtomically(QString::fromStdString(metadataFile), root.dump(4));
     } catch (const std::exception& e) {
         qWarning() << "Error saving metadata:" << e.what();
     }
@@ -824,8 +836,10 @@ void TagManager::loadRejectedTags() {
     if (currentDirectory.empty()) return;
     try {
         nlohmann::json root;
-        if (!readJsonFile(QString::fromStdString(getRejectedTagsPath()), &root)) return;
-        if (!root.is_array()) return;
+        const JsonRead state = readJsonFile(QString::fromStdString(getRejectedTagsPath()),
+                                            nlohmann::json::value_t::array, &root);
+        m_rejectedTagsWritable = state != JsonRead::Unreadable;
+        if (state != JsonRead::Ok) return;
         m_rejectedTagLog.clear();
         m_rejectedTags.clear();
         for (const auto &v : root) {
@@ -859,7 +873,8 @@ void TagManager::saveRejectedTags() const {
         for (const auto &entry : m_rejectedTagLog) {
             arr.push_back(entry);
         }
-        writeFileAtomically(QString::fromStdString(getRejectedTagsPath()), arr.dump(2));
+        if (m_rejectedTagsWritable)
+            writeFileAtomically(QString::fromStdString(getRejectedTagsPath()), arr.dump(2));
     } catch (const std::exception &e) {
         qDebug() << "Error saving rejected tags:" << e.what();
     }

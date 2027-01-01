@@ -40,11 +40,12 @@ public:
         std::memset(&m_zip, 0, sizeof(m_zip));
         if (!m_file.open(QIODevice::ReadOnly) || m_file.size() <= 0)
             return;
-        const qint64 size = m_file.size();
+        qint64 size = m_file.size();
         uchar *data = m_file.map(0, size);
         if (!data) {
             m_copy = m_file.readAll();
             data = reinterpret_cast<uchar *>(m_copy.data());
+            size = m_copy.size();
         }
         m_open = mz_zip_reader_init_mem(&m_zip, data, static_cast<size_t>(size), 0);
     }

@@ -5,6 +5,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -38,34 +39,46 @@ bool moveFile(const QString &from, const QString &to)
 DuplicateSelection checkDuplicateSelection(const QStringList &selected,
                                            const QMap<QString, QSet<QString>> &pathsByHash)
 {
-    const QSet<QString> chosen(selected.begin(), selected.end());
-    DuplicateSelection out;
-    QSet<QString> decided;
-
+    // Compare physical files: one file can be listed under two spellings (Reports/ and
+    // reports/ on a case-insensitive disk) or through a link.
+    QHash<QString, QString> recordedHash;
     for (auto group = pathsByHash.constBegin(); group != pathsByHash.constEnd(); ++group) {
-        const QSet<QString> picked = group.value() & chosen;
-        if (picked.isEmpty())
-            continue;
+        for (const QString &path : group.value())
+            recordedHash.insert(path, group.key());
+    }
 
-        bool copyRemains = false;
-        for (const QString &path : group.value()) {
-            if (!chosen.contains(path) && !QFileInfo(path).isSymLink() && fileSha256(path) == group.key()) {
-                copyRemains = true;
-                break;
-            }
-        }
-        for (const QString &path : picked) {
-            const bool safe = copyRemains && !QFileInfo(path).isSymLink() && fileSha256(path) == group.key();
-            (safe ? out.removable : out.refused) << path;
-            decided.insert(path);
-        }
+    QSet<QString> selectedFiles;
+    QHash<QString, QString> hashOf;              // selected path -> current content hash
+    QHash<QString, QSet<QString>> filesByHash;   // current hash -> selected physical files
+    for (const QString &path : selected) {
+        const QString file = QFileInfo(path).canonicalFilePath();
+        const QString hash = fileSha256(path);
+        selectedFiles.insert(file);
+        hashOf.insert(path, hash);
+        filesByHash[hash].insert(file);
     }
-    for (const QString &path : chosen) {
-        if (!decided.contains(path))
-            out.removable << path;
+
+    QHash<QString, bool> copyRemains;
+    for (auto it = filesByHash.constBegin(); it != filesByHash.constEnd(); ++it) {
+        bool remains = false;
+        for (const QString &path : pathsByHash.value(it.key())) {
+            const QFileInfo fi(path);
+            remains = remains || (!fi.isSymLink() && !selectedFiles.contains(fi.canonicalFilePath())
+                                  && fileSha256(path) == it.key());
+        }
+        copyRemains.insert(it.key(), remains);
     }
-    out.removable.sort();
-    out.refused.sort();
+
+    DuplicateSelection out;
+    for (const QString &path : selected) {
+        const QString hash = hashOf.value(path);
+        const bool inGroup = recordedHash.contains(path);
+        const bool unchanged = !inGroup || recordedHash.value(path) == hash;
+        const bool needsCopy = inGroup || filesByHash.value(hash).size() > 1;
+        const bool safe = !hash.isEmpty() && unchanged && !QFileInfo(path).isSymLink()
+                          && (!needsCopy || copyRemains.value(hash));
+        (safe ? out.removable : out.refused) << path;
+    }
     return out;
 }
 

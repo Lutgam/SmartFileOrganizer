@@ -27,9 +27,9 @@ struct DuplicateSelection {
 };
 
 /// Splits a selection from a duplicate report into files that are safe to remove and files
-/// that are not. Inside a same-content group, a file is removable only while another
-/// unselected regular file still has that content now; recorded hashes can be out of date.
-/// Files outside every group are passed through.
+/// that are not. A file from a same-content group is removable only while another unselected
+/// file still has that content now; recorded hashes can be out of date. The same applies to
+/// files outside every group when identical ones are selected together.
 DuplicateSelection checkDuplicateSelection(const QStringList &selected,
                                            const QMap<QString, QSet<QString>> &pathsByHash);
 

@@ -5778,7 +5778,11 @@ void MainWindow::undoLastPhysicalArchive() {
     }
 
     clearArchiveJournalFile();
-    pushArchiveUndoBatch(stillArchived); // keep what could not be restored, so undo can be retried
+    // Keep what could not be restored so undo can be retried, but never let it block older steps.
+    if (movedAny)
+        pushArchiveUndoBatch(stillArchived);
+    else if (!stillArchived.isEmpty())
+        m_archiveUndoStack.prepend(stillArchived);
     if (btnUndoPhysicalArchive) {
         btnUndoPhysicalArchive->setEnabled(!m_archiveUndoStack.isEmpty());
     }
@@ -8633,7 +8637,6 @@ void MainWindow::analyzeFileForPath(const QString &absPath, bool forceColdArchiv
         return;
     }
 
-    m_forceReanalyzePaths.remove(fp);
 
     if (!m_llamaEngine || !m_llamaEngine->isModelLoaded()) {
         // If we're auto-loading in background, wait (blocking) to avoid "Model not loaded" race.
@@ -8667,6 +8670,7 @@ void MainWindow::analyzeFileForPath(const QString &absPath, bool forceColdArchiv
         return;
     }
 
+    m_forceReanalyzePaths.remove(fp);
     cancelFlag.store(false);
     setUiBusy(true);
     lblStatus->setText(tr("Preparing…"));
@@ -9880,6 +9884,19 @@ void MainWindow::onAnalysisFinished() {
     const std::string &raw = outcome.raw;
     const QString qRaw = QString::fromStdString(raw);
 
+    // Every way out of this handler must move on, or the batch (or the file the user
+    // clicked meanwhile) would wait forever. processNextInQueue() also ends cancelled batches.
+    const auto continueQueue = [this, fp]() {
+        if (m_isBatchMode) {
+            QTimer::singleShot(100, this, &MainWindow::processNextInQueue);
+        } else if (!m_pendingPrioritySingleFile.isEmpty()) {
+            const QString nextP = QDir::cleanPath(m_pendingPrioritySingleFile);
+            m_pendingPrioritySingleFile.clear();
+            if (nextP != fp)
+                QTimer::singleShot(0, this, [this, nextP]() { analyzeFileForPath(nextP, true); });
+        }
+    };
+
     if (raw.rfind("Error:", 0) == 0) {
         const bool cancelled = raw.rfind("Error: Cancelled", 0) == 0
                                || cancelFlag.load(std::memory_order_acquire);
@@ -9889,21 +9906,21 @@ void MainWindow::onAnalysisFinished() {
             refreshCurrentAnalysisTargetUi();
             finishWorker();
             clearAnalysisWorkFlagsAndSyncUi();
+            continueQueue();
             return;
         }
         // Not a result: leave the file unanalysed instead of caching a placeholder for it.
         qWarning() << "[analyze] model error for" << fp << qRaw;
         m_engineFailedPaths.insert(QDir::cleanPath(fp));
         lblStatus->setText(LanguageManager::instance().getText(QStringLiteral("analysis_engine_error")));
-        if (m_isBatchMode) {
+        if (m_isBatchMode)
             ++m_batchCompletedCount;
-            QTimer::singleShot(100, this, &MainWindow::processNextInQueue);
-        }
         updateBackgroundStatusLabel();
         m_currentAnalyzingFile.clear();
         refreshCurrentAnalysisTargetUi();
         finishWorker();
         clearAnalysisWorkFlagsAndSyncUi();
+        continueQueue();
         return;
     }
 
@@ -9913,6 +9930,7 @@ void MainWindow::onAnalysisFinished() {
         refreshCurrentAnalysisTargetUi();
         finishWorker();
         clearAnalysisWorkFlagsAndSyncUi();
+        continueQueue();
         return;
     }
 
@@ -10123,14 +10141,7 @@ void MainWindow::onAnalysisFinished() {
 
     lblStatus->setText(LanguageManager::instance().getText(QStringLiteral("分析完成")));
 
-    if (m_isBatchMode) {
-        QTimer::singleShot(100, this, &MainWindow::processNextInQueue);
-    } else if (!m_pendingPrioritySingleFile.isEmpty()) {
-        const QString nextP = QDir::cleanPath(m_pendingPrioritySingleFile);
-        m_pendingPrioritySingleFile.clear();
-        if (!nextP.isEmpty() && nextP != fp)
-            QTimer::singleShot(0, this, [this, nextP]() { analyzeFileForPath(nextP, true); });
-    }
+    continueQueue();
 
     m_currentAnalyzingFile.clear();
     refreshCurrentAnalysisTargetUi();
