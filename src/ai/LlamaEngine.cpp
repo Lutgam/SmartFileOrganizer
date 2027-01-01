@@ -85,9 +85,9 @@ LlamaEngine::~LlamaEngine() {
 }
 
 void LlamaEngine::setOutputLanguage(const QString &lang) {
-  QMutexLocker<QRecursiveMutex> locker(&m_mutex);
   const QString cleaned = lang.trimmed();
   if (cleaned.isEmpty()) return;
+  QMutexLocker locker(&m_languageMutex);
   m_currentLanguage = cleaned;
 }
 
@@ -113,14 +113,7 @@ void LlamaEngine::startIdleTimerAsync() {
   }, Qt::QueuedConnection);
 }
 
-void LlamaEngine::unloadModel() {
-  QMutexLocker<QRecursiveMutex> locker(&m_mutex);
-  if (m_activeInferences > 0) {
-    // Still in use; postpone unload.
-    if (idleTimer) idleTimer->start();
-    return;
-  }
-
+void LlamaEngine::freeModel() {
   if (ctx) {
     llama_free(ctx);
     ctx = nullptr;
@@ -129,6 +122,17 @@ void LlamaEngine::unloadModel() {
     llama_model_free(model);
     model = nullptr;
   }
+}
+
+void LlamaEngine::unloadModel() {
+  QMutexLocker<QRecursiveMutex> locker(&m_mutex);
+  if (m_activeInferences > 0) {
+    // Still in use; postpone unload.
+    if (idleTimer) idleTimer->start();
+    return;
+  }
+
+  freeModel();
   qDebug() << "[系統] AI 模型閒置超時，已釋放記憶體";
 }
 
@@ -138,15 +142,7 @@ bool LlamaEngine::ensureModelLoaded() {
   if (model && ctx) return true;
   if (m_modelPath.empty()) return false;
 
-  // Free any partial state
-  if (ctx) {
-    llama_free(ctx);
-    ctx = nullptr;
-  }
-  if (model) {
-    llama_model_free(model);
-    model = nullptr;
-  }
+  freeModel();
 
   QFileInfo fileInfo(QString::fromStdString(m_modelPath));
   QString absPath = fileInfo.absoluteFilePath();
@@ -164,7 +160,8 @@ bool LlamaEngine::ensureModelLoaded() {
 
   llama_context_params ctx_params = llama_context_default_params();
   ctx_params.n_ctx = 8192;
-  ctx_params.n_batch = 2048;
+  // The whole prompt is submitted as one batch, so n_batch caps the prompt length.
+  ctx_params.n_batch = ctx_params.n_ctx;
   {
       const int nThreads = readLlamaCpuThreadsFromSettings();
       ctx_params.n_threads = nThreads;
@@ -182,12 +179,6 @@ bool LlamaEngine::ensureModelLoaded() {
 
   qDebug() << "模型載入成功";
   return true;
-}
-
-bool LlamaEngine::isModelLoaded() const
-{
-  QMutexLocker<QRecursiveMutex> locker(&m_mutex);
-  return model != nullptr;
 }
 
 bool LlamaEngine::loadModel(const std::string &modelPath)
@@ -209,14 +200,17 @@ bool LlamaEngine::loadModelImpl(const std::string &modelPath)
     return false;
   }
 
-  {
-    QMutexLocker<QRecursiveMutex> locker(&m_mutex);
-    m_modelPath = modelPath;
-  }
-
   stopIdleTimerAsync();
+  QMutexLocker<QRecursiveMutex> locker(&m_mutex);
+  const std::string previousPath = m_modelPath;
+  if (modelPath != previousPath) freeModel();
+  m_modelPath = modelPath;
   const bool ok = ensureModelLoaded();
-  if (ok) startIdleTimerAsync();
+  if (ok)
+    m_modelUsable.store(true, std::memory_order_release);
+  else
+    m_modelPath = previousPath; // keep the last working model available
+  startIdleTimerAsync();
   return ok;
 }
 
@@ -253,22 +247,7 @@ std::string LlamaEngine::generateResponseImpl(const std::string &prompt, int max
       llama_set_n_threads(ctx, nThreads, nThreads);
   }
 
-  struct LlamaKvCacheFinalClear {
-    llama_context *c;
-    explicit LlamaKvCacheFinalClear(llama_context *ctx) : c(ctx) {}
-    ~LlamaKvCacheFinalClear()
-    {
-#if defined(LLAMA_API_VERSION)
-      if (c) llama_kv_cache_clear(c);
-#endif
-    }
-  } kvFinalClear(ctx);
-
-  // Clear context/KV cache to avoid cross-file leakage.
-  // Prefer llama_kv_cache_clear when available; keep legacy memory clear as a fallback.
-#if defined(LLAMA_API_VERSION)
-  llama_kv_cache_clear(ctx);
-#endif
+  // Forget the previous file, so its content cannot leak into this answer.
   llama_memory_t mem = llama_get_memory(ctx);
   llama_memory_seq_rm(mem, -1, -1, -1);
 
@@ -288,8 +267,7 @@ std::string LlamaEngine::generateResponseImpl(const std::string &prompt, int max
 
   const int n_ctx = static_cast<int>(llama_n_ctx(ctx));
   const int n_batch = static_cast<int>(llama_n_batch(ctx));
-  constexpr int kReserveGenTokens = 200;
-  const int maxByCtx = std::max(1, n_ctx - kReserveGenTokens);
+  const int maxByCtx = std::max(1, n_ctx - std::max(200, maxNewTokens));
   const int maxByBatch = std::max(1, n_batch - 8);
   const size_t maxPromptTokens = static_cast<size_t>(std::min(maxByCtx, maxByBatch));
   if (prompt_tokens.size() > maxPromptTokens) {
@@ -412,15 +390,11 @@ std::string LlamaEngine::suggestTagsImpl(const std::string &filename,
   InferenceGuard guard(this);
   if (!ensureModelLoaded()) return "Error: Model not loaded";
 
-#if defined(LLAMA_API_VERSION)
-  if (ctx) llama_kv_cache_clear(ctx);
-#endif
-
   // --- Language awareness ---
   QString lang;
   {
-    QMutexLocker<QRecursiveMutex> locker(&m_mutex);
-    lang = m_currentLanguage.trimmed();
+    QMutexLocker locker(&m_languageMutex);
+    lang = m_currentLanguage;
   }
   const bool en = (lang.compare(QStringLiteral("en_US"), Qt::CaseInsensitive) == 0);
   const QString contentQ = QString::fromStdString(content).trimmed();

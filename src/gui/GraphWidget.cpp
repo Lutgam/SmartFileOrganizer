@@ -1,4 +1,5 @@
 #include "GraphWidget.h"
+#include "core/PathUtils.h"
 #include "../core/TagManager.h"
 #include "../core/DrawerCategoryLut.h"
 #include <QGraphicsScene>
@@ -75,13 +76,7 @@ static const QString kTagDb = QStringLiteral("🗃️ 資料庫");
 
 static bool sfAbsolutePathUnderWorkspaceRoot(const QString &absPathRaw, const QString &workspaceRootRaw)
 {
-    const QString ws = QDir::cleanPath(workspaceRootRaw);
-    const QString p = QDir::cleanPath(absPathRaw);
-    if (ws.isEmpty() || p.isEmpty())
-        return false;
-    if (p == ws)
-        return true;
-    return p.startsWith(ws + QLatin1Char('/'));
+    return PathUtils::isSameOrUnder(absPathRaw, workspaceRootRaw);
 }
 
 static QString normalizeDisplayTag(const QString &t)

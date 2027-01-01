@@ -1,10 +1,8 @@
 #include "TagManager.h"
 #include <algorithm>
-#include <fstream>
-#include <filesystem>
-#include <iostream>
 #include <vector>
 #include <QDebug>
+#include <QFile>
 #include <QFileInfo>
 #include <QHash>
 #include <QDateTime>
@@ -15,13 +13,13 @@
 #include <QMutexLocker>
 #include <QQueue>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QSet>
+#include <QThread>
 
 #ifdef _WIN32
 #include <windows.h>
 #endif
-
-namespace fs = std::filesystem;
 
 namespace {
 
@@ -32,6 +30,57 @@ const QRegularExpression &aiPrefixStripRegex()
     static const QRegularExpression re(QStringLiteral("^\\[\\s*AI\\s*\\]\\s*"),
                                        QRegularExpression::CaseInsensitiveOption);
     return re;
+}
+
+enum class JsonRead { Missing, Ok, Unreadable };
+
+/// Parses a JSON file into \a out. A damaged file is renamed aside and reported as Missing,
+/// because the next save would otherwise replace the user's tags with nothing. Unreadable
+/// means the file is still there but could not be opened; it must not be overwritten.
+JsonRead readJsonFile(const QString &path, nlohmann::json::value_t expected, nlohmann::json *out)
+{
+    QFile f(path);
+    if (!f.exists())
+        return JsonRead::Missing;
+    // Virus scanners and sync clients can hold the file for a moment.
+    for (int attempt = 0; !f.open(QIODevice::ReadOnly); ++attempt) {
+        if (attempt == 5) {
+            qWarning() << "Cannot open" << path << f.errorString();
+            return JsonRead::Unreadable;
+        }
+        QThread::msleep(50);
+    }
+    const QByteArray bytes = f.readAll();
+    f.close();
+    *out = nlohmann::json::parse(bytes.constBegin(), bytes.constEnd(), nullptr, /*allow_exceptions=*/false);
+    if (out->type() == expected)
+        return JsonRead::Ok;
+    const QString aside = path + QStringLiteral(".corrupt-")
+                          + QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"));
+    const bool kept = QFile::rename(path, aside);
+    qWarning() << "Damaged JSON file" << path << "kept as" << aside << kept;
+    return kept ? JsonRead::Missing : JsonRead::Unreadable;
+}
+
+/// Atomic replace: a crash or full disk leaves the previous file intact.
+bool writeFileAtomically(const QString &path, const std::string &bytes)
+{
+    QSaveFile f(path);
+    if (f.open(QIODevice::WriteOnly)
+        && f.write(bytes.data(), static_cast<qint64>(bytes.size())) == static_cast<qint64>(bytes.size())
+        && f.commit())
+        return true;
+    qWarning() << "Cannot write" << path << f.errorString();
+    return false;
+}
+
+void ensureHiddenDir(const QString &path)
+{
+    QDir().mkpath(path);
+#ifdef _WIN32
+    SetFileAttributesW(reinterpret_cast<const wchar_t *>(QDir::toNativeSeparators(path).utf16()),
+                       FILE_ATTRIBUTE_HIDDEN);
+#endif
 }
 
 } // namespace
@@ -182,13 +231,13 @@ void TagManager::loadTags(const std::string& directory) {
     loadRejectedTags();
 
     if (currentDirectory.empty() || metadataFile.empty()) return;
-    if (!fs::exists(metadataFile)) return;
 
     try {
-        std::ifstream f(metadataFile);
         nlohmann::json root;
-        f >> root;
-        if (!root.is_object()) return;
+        const JsonRead state = readJsonFile(QString::fromStdString(metadataFile),
+                                            nlohmann::json::value_t::object, &root);
+        m_metadataWritable = state != JsonRead::Unreadable;
+        if (state != JsonRead::Ok) return;
 
         const bool isV2 = root.contains("schema_version") && root["schema_version"].is_number_integer()
                           && root["schema_version"].get<int>() == 2 && root.contains("files")
@@ -260,13 +309,7 @@ void TagManager::saveTags() {
     QMutexLocker locker(&m_mutex);
     if (currentDirectory.empty()) return;
 
-    std::string smartfileDir = currentDirectory + "/.smartfile";
-    if (!fs::exists(smartfileDir)) {
-        fs::create_directory(smartfileDir);
-    }
-#ifdef _WIN32
-    SetFileAttributesA(smartfileDir.c_str(), FILE_ATTRIBUTE_HIDDEN);
-#endif
+    ensureHiddenDir(QString::fromStdString(currentDirectory + "/.smartfile"));
 
     try {
         nlohmann::json root = nlohmann::json::object();
@@ -285,6 +328,11 @@ void TagManager::saveTags() {
             }
             files[file.toStdString()] = obj;
         }
+        // Keep hashes of files that currently have no tags; they key the analysis cache.
+        for (const auto &[file, hash] : m_pathToContentHash) {
+            if (!hash.isEmpty() && !m_fileToTags.count(file))
+                files[file.toStdString()] = {{"tags", nlohmann::json::array()}, {"content_sha256", hash.toStdString()}};
+        }
         root["files"] = files;
 
         nlohmann::json cache = nlohmann::json::object();
@@ -300,10 +348,10 @@ void TagManager::saveTags() {
         }
         root["tag_parents"] = tp;
 
-        std::ofstream f(metadataFile);
-        f << root.dump(4);
+        if (m_metadataWritable)
+            writeFileAtomically(QString::fromStdString(metadataFile), root.dump(4));
     } catch (const std::exception& e) {
-        std::cerr << "Error saving metadata: " << e.what() << std::endl;
+        qWarning() << "Error saving metadata:" << e.what();
     }
 
     // Persist rejected tags as well
@@ -481,6 +529,13 @@ void TagManager::relocateFilePath(const QString& oldPath, const QString& newPath
         }
     }
 
+    for (nlohmann::json &entry : m_rejectedTagLog) {
+        if (entry.is_object() && entry.value("file", std::string()) == QDir::cleanPath(oldPath).toStdString()) {
+            entry["file"] = QDir::cleanPath(newPath).toStdString();
+            changed = true;
+        }
+    }
+
     if (changed && saveMetadata) {
         saveTags();
     }
@@ -579,7 +634,7 @@ void TagManager::purgeInvalidHashAnalysisCache(bool save)
     auto summaryOk = [](const QString &sum) {
         const QString t = sum.trimmed();
         if (t.isEmpty()) return false;
-        return !t.contains(QStringLiteral("Error"), Qt::CaseInsensitive);
+        return !t.startsWith(QStringLiteral("Error:"), Qt::CaseInsensitive);
     };
 
     auto suffixAnalyzable = [](const QString &sfxLower) -> bool {
@@ -617,42 +672,19 @@ void TagManager::purgeInvalidHashAnalysisCache(bool save)
         return kPlain.contains(sfxLower) || kZipPdf.contains(sfxLower);
     };
 
+    QSet<QString> hashesOfAnalyzableFiles;
+    for (const auto &[path, hash] : m_pathToContentHash) {
+        if (suffixAnalyzable(QFileInfo(path).suffix().toLower()))
+            hashesOfAnalyzableFiles.insert(hash.toLower());
+    }
+
     std::vector<QString> toErase;
     for (const auto &pr : m_hashAnalysisCache) {
         const QString &hx = pr.first;
-        QJsonParseError err{};
-        const QByteArray raw = QByteArray::fromStdString(pr.second.dump());
-        const QJsonDocument d = QJsonDocument::fromJson(raw, &err);
-        if (err.error != QJsonParseError::NoError || !d.isObject()) {
-            toErase.push_back(hx);
-            continue;
-        }
-        const QJsonObject obj = d.object();
-        const QString summary = obj.value(QStringLiteral("summary")).toString();
-        if (!summaryOk(summary)) {
-            toErase.push_back(hx);
-            continue;
-        }
-
-        QStringList paths;
-        for (const auto &pe : m_pathToContentHash) {
-            if (pe.second.compare(hx, Qt::CaseInsensitive) == 0)
-                paths << pe.first;
-        }
-        paths.removeDuplicates();
-        if (paths.isEmpty()) {
-            toErase.push_back(hx);
-            continue;
-        }
-
-        bool anyGood = false;
-        for (const QString &p : paths) {
-            if (suffixAnalyzable(QFileInfo(p).suffix().toLower())) {
-                anyGood = true;
-                break;
-            }
-        }
-        if (!anyGood)
+        const QString summary = pr.second.is_object()
+                                    ? QString::fromStdString(pr.second.value("summary", std::string()))
+                                    : QString();
+        if (!summaryOk(summary) || !hashesOfAnalyzableFiles.contains(hx.toLower()))
             toErase.push_back(hx);
     }
 
@@ -802,13 +834,12 @@ void TagManager::purgeRejectedTagEntriesWithTag(const QString &tag) {
 
 void TagManager::loadRejectedTags() {
     if (currentDirectory.empty()) return;
-    const std::string path = getRejectedTagsPath();
-    if (!fs::exists(path)) return;
     try {
-        std::ifstream f(path);
         nlohmann::json root;
-        f >> root;
-        if (!root.is_array()) return;
+        const JsonRead state = readJsonFile(QString::fromStdString(getRejectedTagsPath()),
+                                            nlohmann::json::value_t::array, &root);
+        m_rejectedTagsWritable = state != JsonRead::Unreadable;
+        if (state != JsonRead::Ok) return;
         m_rejectedTagLog.clear();
         m_rejectedTags.clear();
         for (const auto &v : root) {
@@ -835,21 +866,15 @@ void TagManager::loadRejectedTags() {
 
 void TagManager::saveRejectedTags() const {
     if (currentDirectory.empty()) return;
-    const std::string smartfileDir = currentDirectory + "/.smartfile";
-    if (!fs::exists(smartfileDir)) {
-        fs::create_directory(smartfileDir);
-    }
-#ifdef _WIN32
-    SetFileAttributesA(smartfileDir.c_str(), FILE_ATTRIBUTE_HIDDEN);
-#endif
+    ensureHiddenDir(QString::fromStdString(currentDirectory + "/.smartfile"));
 
     try {
         nlohmann::json arr = nlohmann::json::array();
         for (const auto &entry : m_rejectedTagLog) {
             arr.push_back(entry);
         }
-        std::ofstream f(getRejectedTagsPath());
-        f << arr.dump(2);
+        if (m_rejectedTagsWritable)
+            writeFileAtomically(QString::fromStdString(getRejectedTagsPath()), arr.dump(2));
     } catch (const std::exception &e) {
         qDebug() << "Error saving rejected tags:" << e.what();
     }
@@ -1027,13 +1052,10 @@ void TagManager::factoryResetWorkspaceData()
         m_rejectedTagLog.clear();
         m_tagParents.clear();
     }
-    try {
-        if (!metaPath.empty() && fs::exists(metaPath)) fs::remove(metaPath);
-        if (!rejPath.empty() && fs::exists(rejPath)) fs::remove(rejPath);
-    } catch (const std::exception &e) {
-        qDebug() << "TagManager::factoryResetWorkspaceData remove error:" << e.what();
-    } catch (...) {
-        qDebug() << "TagManager::factoryResetWorkspaceData remove unknown error";
+    for (const std::string &path : {metaPath, rejPath}) {
+        QFile f(QString::fromStdString(path));
+        if (f.exists() && !f.remove())
+            qWarning() << "Cannot remove" << f.fileName() << f.errorString();
     }
 }
 

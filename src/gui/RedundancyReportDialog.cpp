@@ -1,10 +1,13 @@
 #include "RedundancyReportDialog.h"
 #include "LanguageManager.h"
+#include "core/SafeFileOps.h"
 
 #include <algorithm>
 
 #include <QCheckBox>
+#include <QDir>
 #include <QFile>
+#include <QGuiApplication>
 #include <QHeaderView>
 #include <QLabel>
 #include <QMessageBox>
@@ -75,7 +78,7 @@ RedundancyReportDialog::RedundancyReportDialog(QWidget *parent,
                                                int nameConflictPathCount,
                                                const QMap<QString, QSet<QString>> &hashToPaths,
                                                const QMap<QString, QSet<QString>> &baseNameToPaths)
-    : QDialog(parent)
+    : QDialog(parent), m_pathsByHash(hashToPaths)
 {
     setWindowTitle(LanguageManager::instance().getText(QStringLiteral("redundancy_dialog_title")));
 
@@ -220,24 +223,49 @@ void RedundancyReportDialog::onExecuteDelete()
         return;
     }
 
-    QStringList removed;
-    for (const QString &p : toDelete) {
-        if (QFile::remove(p)) removed << p;
-    }
-
-    if (!removed.isEmpty()) {
-        QString bulletLines;
-        for (const QString &p : removed) bulletLines += QStringLiteral("- %1\n").arg(p);
-        bulletLines = bulletLines.trimmed();
-        QMessageBox::information(this,
-                                 lm.getText(QStringLiteral("redundancy_dialog_title")),
-                                 lm.getText(QStringLiteral("redundancy_delete_success")).arg(bulletLines));
-        emit redundantFilesRemoved(removed);
-        accept();
+    const QStringList removed = confirmAndMoveToTrash(this, toDelete, m_pathsByHash);
+    if (removed.isEmpty())
         return;
-    }
+    emit redundantFilesRemoved(removed);
+    accept();
+}
 
-    QMessageBox::warning(this,
-                         lm.getText(QStringLiteral("redundancy_dialog_title")),
-                         lm.getText(QStringLiteral("redundancy_delete_none")));
+QStringList RedundancyReportDialog::confirmAndMoveToTrash(QWidget *parent, const QStringList &selected,
+                                                          const QMap<QString, QSet<QString>> &pathsByHash)
+{
+    auto &lm = LanguageManager::instance();
+    const QString title = lm.getText(QStringLiteral("redundancy_dialog_title"));
+    const auto bullets = [](const QStringList &paths) {
+        QStringList lines;
+        for (const QString &p : paths.mid(0, 15))
+            lines << QStringLiteral("- ") + QDir::toNativeSeparators(p);
+        if (paths.size() > lines.size())
+            lines << QStringLiteral("…");
+        return lines.join(QLatin1Char('\n'));
+    };
+
+    QGuiApplication::setOverrideCursor(Qt::WaitCursor); // re-hashes the selected groups
+    const SafeFileOps::DuplicateSelection check = SafeFileOps::checkDuplicateSelection(selected, pathsByHash);
+    QGuiApplication::restoreOverrideCursor();
+
+    if (!check.refused.isEmpty())
+        QMessageBox::warning(parent, title, lm.getText(QStringLiteral("redundancy_delete_refused"))
+                                                .arg(check.refused.size()).arg(bullets(check.refused)));
+    if (check.removable.isEmpty())
+        return {};
+    if (QMessageBox::question(parent, title, lm.getText(QStringLiteral("redundancy_delete_confirm"))
+                                                 .arg(check.removable.size()).arg(bullets(check.removable)),
+                              QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+        return {};
+
+    QStringList removed;
+    QStringList failed;
+    for (const QString &p : check.removable)
+        (QFile::moveToTrash(p) ? removed : failed) << p;
+    if (!failed.isEmpty())
+        QMessageBox::warning(parent, title, lm.getText(QStringLiteral("trash_failed")).arg(bullets(failed)));
+    if (!removed.isEmpty())
+        QMessageBox::information(parent, title,
+                                 lm.getText(QStringLiteral("redundancy_delete_success")).arg(bullets(removed)));
+    return removed;
 }

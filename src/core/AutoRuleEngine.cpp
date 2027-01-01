@@ -1,9 +1,11 @@
 #include "AutoRuleEngine.h"
+#include "PathUtils.h"
 
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QSaveFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -61,11 +63,11 @@ bool SfAutoRuleEngine::saveToFile(const QString &absPath, const QVector<SfAutoRu
     QJsonObject root;
     root.insert(QStringLiteral("version"), 1);
     root.insert(QStringLiteral("rules"), arr);
-    QFile f(absPath);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate))
+    QSaveFile f(absPath);
+    if (!f.open(QIODevice::WriteOnly))
         return false;
     f.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
-    return true;
+    return f.commit();
 }
 
 bool SfAutoRuleEngine::ruleMatchesFile(const SfAutoRule &rule, const QString &absFilePath)
@@ -74,16 +76,17 @@ bool SfAutoRuleEngine::ruleMatchesFile(const SfAutoRule &rule, const QString &ab
         return false;
     const QFileInfo fi(absFilePath);
     if (!rule.folder.trimmed().isEmpty()) {
-        const QString want = QDir::cleanPath(rule.folder);
-        const QString have = QDir::cleanPath(fi.absolutePath());
-        if (have != want && !have.startsWith(want + QLatin1Char('/')))
+        if (!PathUtils::isSameOrUnder(fi.absolutePath(), rule.folder))
             return false;
     }
     if (!rule.suffixCsv.trimmed().isEmpty()) {
         bool ok = false;
         const QString suffix = fi.suffix().toLower();
         for (const QString &s : rule.suffixCsv.split(QLatin1Char(','), Qt::SkipEmptyParts)) {
-            if (s.trimmed().toLower() == suffix) {
+            QString want = s.trimmed().toLower();
+            if (want.startsWith(QLatin1Char('.')))
+                want.remove(0, 1);
+            if (want == suffix) {
                 ok = true;
                 break;
             }
@@ -109,7 +112,7 @@ QVector<SfAutoRuleEngine::Match> SfAutoRuleEngine::findMatches(const QVector<SfA
     QDirIterator it(rootClean, QDir::Files | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
     while (it.hasNext()) {
         const QString p = QDir::cleanPath(it.next());
-        if (p.contains(QStringLiteral("/.smartfile")))
+        if (PathUtils::isInDotFolder(p, rootClean))
             continue;
         for (int i = 0; i < rules.size(); ++i) {
             if (!ruleMatchesFile(rules[i], p))

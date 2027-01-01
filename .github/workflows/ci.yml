@@ -4,59 +4,77 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build-macos:
-    name: macOS (arm64, AppleClang)
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS (arm64, AppleClang)
+            os: macos-latest
+            exe_dir: build
+          - name: Windows (x64, MSVC)
+            os: windows-latest
+            arch: win64_msvc2022_64
+            exe_dir: build/Release
+          - name: Linux (x64, GCC)
+            os: ubuntu-latest
+            exe_dir: build
+    defaults:
+      run:
+        shell: bash
+    env:
+      QT_QPA_PLATFORM: offscreen
 
+    steps:
+      - uses: actions/checkout@v7
+
+      # Qt 6.8.3 and 6.9.0 link the AGL framework, which the macOS 26 SDK removed.
       - name: Install Qt
         uses: jurplel/install-qt-action@v4
         with:
-          version: '6.8.*'
+          version: '6.9.3'
+          arch: ${{ matrix.arch }}
+          modules: qtpdf
           cache: true
-
-      - name: Cache llama.cpp build
-        uses: actions/cache@v4
-        with:
-          path: build/_deps
-          key: deps-macos-${{ hashFiles('CMakeLists.txt') }}
 
       - name: Configure
         run: cmake -B build -DCMAKE_BUILD_TYPE=Release
-
-      - name: Build
-        run: cmake --build build --parallel 4
-
-      - name: Run unit tests
-        run: ctest --test-dir build --output-on-failure
-
-  build-windows:
-    name: Windows (x64, MSVC)
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Qt
-        uses: jurplel/install-qt-action@v4
-        with:
-          version: '6.8.*'
-          arch: win64_msvc2022_64
-          cache: true
-
-      - name: Cache llama.cpp build
-        uses: actions/cache@v4
-        with:
-          path: build/_deps
-          key: deps-windows-${{ hashFiles('CMakeLists.txt') }}
-
-      - name: Configure
-        run: cmake -B build
 
       - name: Build
         run: cmake --build build --config Release --parallel 4
 
       - name: Run unit tests
         run: ctest --test-dir build -C Release --output-on-failure
+
+      # Qt Test prints nothing to a pipe on Windows, so write the details to files first.
+      - name: Show failed tests
+        if: failure() && runner.os == 'Windows'
+        run: |
+          for t in build/Release/test_*.exe; do "$t" -o "$t.txt,txt" || cat "$t.txt"; done
+
+      - name: Start the app with a Chinese workspace path
+        timeout-minutes: 3
+        run: |
+          mkdir -p "測試工作區/報告"
+          "${{ matrix.exe_dir }}/SmartFileOrganizer" --self-test "測試工作區"
+
+      # Downloads a small model, so it is skipped for plain pushes.
+      - name: Analyze files with a real model
+        if: github.event_name != 'push'
+        timeout-minutes: 15
+        run: |
+          curl -fsSL --retry 3 -o model.gguf \
+            https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf
+          "${{ matrix.exe_dir }}/sfo_eval" --generate "語料"
+          "${{ matrix.exe_dir }}/sfo_eval" --run "語料" --model model.gguf --limit 3 2>/dev/null
+          grep -q '"raw_json_valid_rate_pct": 100' "語料/eval_results.json"

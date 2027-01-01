@@ -2,27 +2,9 @@ cmake_minimum_required(VERSION 3.16)
 
 project(SmartFileOrganizer LANGUAGES C CXX)
 
-set(CMAKE_CXX_STANDARD 20)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-
 find_package(Qt6 REQUIRED COMPONENTS Widgets Concurrent Network)
 find_package(Qt6 COMPONENTS Pdf QUIET)
 find_package(Qt6 COMPONENTS Test QUIET)
-
-set(CMAKE_AUTOMOC ON)
-set(CMAKE_AUTORCC ON)
-set(CMAKE_AUTOUIC ON)
-
-if(WIN32)
-    add_compile_definitions(_WIN32_WINNT=0x0A00 NOMINMAX)
-    link_libraries(ws2_32)
-endif()
-
-# MSVC parses narrow string literals with the ANSI codepage by default; our
-# sources contain UTF-8 CJK literals, so force UTF-8 source/execution charset.
-if(MSVC)
-    add_compile_options(/utf-8)
-endif()
 
 include(FetchContent)
 
@@ -31,11 +13,15 @@ set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+# Link llama.cpp statically so the executables run from any folder without
+# having to locate its shared libraries.
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 
 FetchContent_Declare(
     llama_cpp
     GIT_REPOSITORY https://github.com/ggerganov/llama.cpp
     GIT_TAG        b9587
+    GIT_SHALLOW    TRUE
 )
 
 FetchContent_Declare(
@@ -50,10 +36,29 @@ FetchContent_Declare(
 
 FetchContent_MakeAvailable(llama_cpp json miniz)
 
+# Keep these below FetchContent_MakeAvailable: llama.cpp targets C++17, and with
+# C++20 its u8"" literals become char8_t, which MSVC refuses to compile.
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_AUTOMOC ON)
+set(CMAKE_AUTORCC ON)
+set(CMAKE_AUTOUIC ON)
+
+if(WIN32)
+    add_compile_definitions(_WIN32_WINNT=0x0A00 NOMINMAX)
+    link_libraries(ws2_32)
+endif()
+
+# MSVC parses narrow string literals with the ANSI codepage by default; our
+# sources contain UTF-8 CJK literals, so force UTF-8 source/execution charset.
+if(MSVC)
+    add_compile_options(/utf-8 /bigobj)
+endif()
+
 # --- Core library: pure-Qt logic shared by the app, the tests and the eval runner ---
 add_library(sfo_core STATIC
-    src/core/FileScanner.cpp
-    src/core/FileScanner.h
+    src/core/SafeFileOps.cpp
+    src/core/SafeFileOps.h
     src/core/TagManager.cpp
     src/core/TagManager.h
     src/core/DrawerCategoryLut.cpp
@@ -156,4 +161,5 @@ if (Qt6Test_FOUND)
     sfo_add_test(test_documentparser)
     sfo_add_test(test_aijson)
     sfo_add_test(test_autorules)
+    sfo_add_test(test_safefileops)
 endif()

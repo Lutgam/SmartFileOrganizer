@@ -22,7 +22,7 @@ private slots:
     void ensure_fencedJsonAccepted();
     void ensure_proseWrappedJsonAccepted();
     void ensure_emptyInputFailsafe();
-    void ensure_errorInputFailsafe();
+    void ensure_errorPassesThrough();
     void ensure_cancelledPassesThrough();
     void ensure_alwaysReturnsValidJson();
     void tags_cappedAtThree();
@@ -86,11 +86,10 @@ void TestAiJson::ensure_emptyInputFailsafe()
     QVERIFY(!obj.value(QStringLiteral("tags")).toArray().isEmpty());
 }
 
-void TestAiJson::ensure_errorInputFailsafe()
+void TestAiJson::ensure_errorPassesThrough()
 {
-    const std::string out = ensureSuggestTagsJson("Error: Model not loaded", "");
-    const QJsonObject obj = parse(out);
-    QVERIFY(!obj.value(QStringLiteral("summary")).toString().isEmpty());
+    const std::string raw = "Error: Model not loaded";
+    QCOMPARE(ensureSuggestTagsJson(raw, ""), raw);
 }
 
 void TestAiJson::ensure_cancelledPassesThrough()

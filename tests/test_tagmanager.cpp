@@ -26,6 +26,8 @@ private slots:
     void persistence_saveAndReload();
     void contextualRejectedTags();
     void tagParents_hierarchy();
+    void persistence_unicodeWorkspace();
+    void persistence_keepsUnreadableMetadata();
 };
 
 void TestTagManager::stripAiPrefix_variants()
@@ -229,6 +231,48 @@ void TestTagManager::tagParents_hierarchy()
 
     const auto children = tm.directChildTags(QStringLiteral("[AI] 父分類"));
     QCOMPARE(children.size(), std::size_t(1));
+}
+
+void TestTagManager::persistence_unicodeWorkspace()
+{
+    QTemporaryDir dir;
+    const QString workspace = dir.path() + QStringLiteral("/專題資料夾");
+    QVERIFY(QDir().mkpath(workspace));
+    const QString f = workspace + QStringLiteral("/報告.txt");
+    {
+        TagManager tm;
+        tm.loadTags(workspace.toStdString());
+        tm.addTag(f, QStringLiteral("期末"));
+        tm.addRejectedTag(QStringLiteral("雜訊"));
+    }
+    QVERIFY(QFile::exists(workspace + QStringLiteral("/.smartfile/metadata.json")));
+
+    TagManager tm;
+    tm.loadTags(workspace.toStdString());
+    QCOMPARE(tm.getTags(f).size(), std::size_t(1));
+    QVERIFY(tm.getRejectedTags().contains(QStringLiteral("雜訊")));
+}
+
+void TestTagManager::persistence_keepsUnreadableMetadata()
+{
+    QTemporaryDir dir;
+    const QDir meta(dir.path() + QStringLiteral("/.smartfile"));
+    QVERIFY(QDir().mkpath(meta.path()));
+    const QByteArray truncated = QByteArrayLiteral("{\"schema_version\": 2, \"files\": {\"/a.txt\": {\"ta");
+    QFile damaged(meta.filePath(QStringLiteral("metadata.json")));
+    QVERIFY(damaged.open(QIODevice::WriteOnly));
+    damaged.write(truncated);
+    damaged.close();
+
+    TagManager tm;
+    tm.loadTags(dir.path().toStdString());
+    tm.addTag(dir.path() + QStringLiteral("/b.txt"), QStringLiteral("新標籤"));
+
+    const QStringList kept = meta.entryList({QStringLiteral("metadata.json.corrupt-*")}, QDir::Files | QDir::Hidden);
+    QCOMPARE(kept.size(), 1);
+    QFile copy(meta.filePath(kept.first()));
+    QVERIFY(copy.open(QIODevice::ReadOnly));
+    QCOMPARE(copy.readAll(), truncated);
 }
 
 QTEST_GUILESS_MAIN(TestTagManager)

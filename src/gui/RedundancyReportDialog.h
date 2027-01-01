@@ -21,6 +21,11 @@ public:
                                     const QMap<QString, QSet<QString>> &hashToPaths,
                                     const QMap<QString, QSet<QString>> &baseNameToPaths);
 
+    /// Asks for confirmation, then moves the files to the trash (never deletes them).
+    /// Refuses files whose last identical copy would disappear. Returns what was moved.
+    static QStringList confirmAndMoveToTrash(QWidget *parent, const QStringList &selected,
+                                             const QMap<QString, QSet<QString>> &pathsByHash);
+
 signals:
     void redundantFilesRemoved(const QStringList &absolutePaths);
 
@@ -32,6 +37,7 @@ private:
     void appendNameConflictSection(const QMap<QString, QSet<QString>> &baseNameToPaths);
 
     QTreeWidget *m_tree = nullptr;
+    QMap<QString, QSet<QString>> m_pathsByHash;
 };
 
 #endif // REDUNDANCYREPORTDIALOG_H

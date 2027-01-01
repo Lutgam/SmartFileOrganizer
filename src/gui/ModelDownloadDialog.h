@@ -1,6 +1,7 @@
 #ifndef MODELDOWNLOADDIALOG_H
 #define MODELDOWNLOADDIALOG_H
 
+#include <QCryptographicHash>
 #include <QDialog>
 #include <QUrl>
 #include <QVector>
@@ -26,6 +27,9 @@ public:
     QString downloadedLlmPath() const { return m_downloadedLlmPath; }
     QString downloadedEmbeddingPath() const { return m_downloadedEmbeddingPath; }
 
+    /// Also reached through Esc and the window's close button.
+    void reject() override;
+
 private:
     struct DownloadItem {
         QString label;
@@ -37,6 +41,8 @@ private:
 
     void startNextDownload();
     void onDownloadFinished();
+    void writeAvailableData();
+    void stopWithError(const QString &message);
     void appendLog(const QString &line);
     static bool looksLikeValidGguf(const QString &path, qint64 minBytes);
 
@@ -47,6 +53,8 @@ private:
     QNetworkAccessManager *m_nam = nullptr;
     QNetworkReply *m_reply = nullptr;
     QFile *m_outFile = nullptr;
+    QCryptographicHash m_sha256{QCryptographicHash::Sha256};
+    bool m_writeFailed = false;
 
     QCheckBox *m_chkLlm = nullptr;
     QCheckBox *m_chkEmbedding = nullptr;

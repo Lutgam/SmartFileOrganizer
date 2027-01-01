@@ -6,6 +6,7 @@
 #include <QFileInfo>
 #include <QMutexLocker>
 
+#include <algorithm>
 #include <cmath>
 #include <vector>
 
@@ -48,8 +49,9 @@ bool EmbeddingEngine::loadModel(const std::string &modelPath)
 
     llama_context_params cp = llama_context_default_params();
     cp.embeddings = true;
-    cp.n_ctx = 2048;
-    cp.n_batch = 2048;
+    cp.n_ctx = static_cast<uint32_t>(std::min(2048, llama_model_n_ctx_train(m_model)));
+    cp.n_batch = cp.n_ctx;
+    cp.n_ubatch = cp.n_ctx; // encoder models must process the input in a single micro-batch
     cp.pooling_type = LLAMA_POOLING_TYPE_UNSPECIFIED; // honor GGUF metadata (BGE: CLS)
     m_ctx = llama_init_from_model(m_model, cp);
     if (!m_ctx) {

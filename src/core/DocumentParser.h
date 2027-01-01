@@ -1,7 +1,6 @@
 #ifndef DOCUMENTPARSER_H
 #define DOCUMENTPARSER_H
 
-#include <string>
 #include <QString>
 
 class DocumentParser
@@ -10,8 +9,6 @@ public:
     static constexpr int kAiPdfMaxPages = 5;
     static constexpr int kAiTextMaxChars = 1800;
 
-    static std::string extractText(const std::string& filePath);
-    /// Prefer this for paths with non-Latin characters (uses Qt I/O end-to-end).
     static QString extractTextQString(const QString& filePath);
     static QString extractPdfText(const QString& filePath);
     /// Text for LLM analysis: PDF/office routing, page/length limits, metadata fallback.
@@ -25,10 +22,13 @@ public:
     /// classified, even without an extractable text layer.
     static QString extractMetadataContext(const QString& filePath);
 
+    /// Start of a text file, decoded as UTF-8, UTF-16 (with BOM) or Big5.
+    /// Empty when the file cannot be opened or looks binary.
+    static QString readPlainTextHead(const QString& filePath, qint64 maxBytes);
+
 private:
-    static std::string parsDocx(const std::string& filePath);
-    static std::string parseXlsx(const std::string& filePath);
-    static std::string parsePdf(const std::string& filePath);
+    static QString parseDocx(const QString& filePath);
+    static QString parseXlsx(const QString& filePath);
 };
 
 #endif // DOCUMENTPARSER_H

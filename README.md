@@ -1,7 +1,8 @@
 # 📂 SmartFile Organizer (智慧檔案管理系統)
 
 ![Version](https://img.shields.io/badge/version-1.0.0-blue.svg)
-![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-lightgrey.svg)
+![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey.svg)
+[![CI](https://github.com/Lutgam/SmartFileOrganizer/actions/workflows/ci.yml/badge.svg)](https://github.com/Lutgam/SmartFileOrganizer/actions/workflows/ci.yml)
 ![C++](https://img.shields.io/badge/C++-20-00599C?logo=c%2B%2B)
 ![Qt](https://img.shields.io/badge/Qt-6.x-41CD52?logo=qt)
 ![AI](https://img.shields.io/badge/Edge%20AI-llama.cpp-FF9900)
@@ -32,7 +33,7 @@ SmartFile Organizer 是一款 **隱私優先（100% 本地運算）** 的 AI 檔
 * **🔎 向量語意搜尋** — 專用 embedding 模型（BGE-M3）對全工作區建立向量索引，自然語言搜尋不限檔案數量，索引持久化、跨次啟動累積
 * **🗂️ 自動規則引擎** — 確定性整理規則（資料夾／副檔名／檔名 → 加標籤／歸檔），套用前必先預覽
 * **🛡️ 資料安全** — 實體歸檔具備交易日誌（當機可復原）、10 層復原堆疊；檔案在外部被改名／搬移時以 content-hash 自動重新接回標籤
-* **🗑️ 重複檔案掃描** — 獨立全工作區掃描（先比大小再比 SHA-256），不需先執行 AI 分析
+* **🗑️ 重複檔案掃描** — 獨立全工作區掃描（先比大小再比 SHA-256），不需先執行 AI 分析；清理時只移到資源回收桶（垃圾桶），並且一定保留一份
 * **⚡ 體驗細節** — 批次分析 ETA 預估、暫停／恢復、電池供電自動暫停（可選）、低信心結果標示、簡易模式與新手引導、繁中／英文雙語介面
 
 ## 🛠️ 技術堆疊
@@ -41,7 +42,7 @@ SmartFile Organizer 是一款 **隱私優先（100% 本地運算）** 的 AI 檔
 * **語言**: C++20
 * **AI**: llama.cpp（GGUF；聊天模型 + embedding 模型）
 * **持久化**: JSON metadata + QSettings + 二進位向量索引
-* **測試**: Qt Test（5 個測試套件），GitHub Actions CI（macOS + Windows）
+* **測試**: Qt Test（6 個測試套件），GitHub Actions CI（macOS、Windows、Linux 都會建置、跑測試並實際啟動程式）
 
 ## 🏗️ 架構
 
@@ -73,18 +74,21 @@ graph TD
 | RAM | 8 GB（模型載入後峰值約 6 GB） | 16 GB |
 | 硬碟 | 5 GB（模型檔） | 8 GB |
 | macOS | Apple Silicon（Metal 加速） | M 系列晶片 |
-| Windows | x64、AVX2 CPU | 具獨立 GPU 更佳 |
+| Windows | Windows 10 以上、x64、AVX2 CPU（CPU 推論） | 多核心 CPU |
+| Linux | x64、AVX2 CPU、glibc 2.35 以上（CPU 推論） | 多核心 CPU |
 
 低於 4 GB RAM 時程式會於啟動時警告；推論可能極慢或失敗。
 
 ## 🚀 快速啟動
+
+需要 CMake 3.16 以上、支援 C++20 的編譯器，以及 Qt 6（建議含 Qt Pdf 模組，否則無法讀取 PDF 內文）。**macOS 26 以上請用 Qt 6.9.2 以上**：更早的版本會連結已被 Apple 移除的 AGL framework。
 
 ```bash
 git clone https://github.com/Lutgam/SmartFileOrganizer.git
 cd SmartFileOrganizer
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
-./build/SmartFileOrganizer
+./build/SmartFileOrganizer          # Windows：build\Release\SmartFileOrganizer.exe
 ```
 
 1. 首次啟動若無模型，會引導您**一鍵下載建議模型**（Qwen2.5-3B + BGE-M3，含進度與完整性驗證）；也可在設定中手動指定任何 `.gguf`。

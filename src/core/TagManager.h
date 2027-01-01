@@ -110,6 +110,9 @@ private:
 
     std::set<QString> m_rejectedTags;
     std::vector<nlohmann::json> m_rejectedTagLog;
+    /// False when the file on disk could not be read: saving would destroy its content.
+    bool m_metadataWritable = true;
+    bool m_rejectedTagsWritable = true;
     std::map<QString, QString> m_pathToContentHash;
     std::map<QString, nlohmann::json> m_hashAnalysisCache;
     /// Child tag (canonical) → parent tag (canonical). Only meaningful edges are stored.
