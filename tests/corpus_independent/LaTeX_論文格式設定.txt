@@ -1,0 +1,5 @@
+\documentclass[12pt,a4paper]{article}
+\usepackage{xeCJK}
+\setCJKmainfont{Noto Serif CJK TC}
+\linespread{1.5}
+\usepackage[margin=2.5cm]{geometry}

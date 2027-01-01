@@ -1,0 +1,1 @@
+統一採用 元件類別/狀態/尺寸 格式，例如 Button/Primary/Large、Input/Error/Default。Auto Layout 間距皆以 4px 為倍數，禁止使用零散數值。

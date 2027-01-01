@@ -27,6 +27,7 @@ private slots:
     void contextualRejectedTags();
     void tagParents_hierarchy();
     void persistence_unicodeWorkspace();
+    void aiTagsInModelOrder_usesCachedAnalysis();
     void persistence_keepsUnreadableMetadata();
 };
 
@@ -231,6 +232,29 @@ void TestTagManager::tagParents_hierarchy()
 
     const auto children = tm.directChildTags(QStringLiteral("[AI] 父分類"));
     QCOMPARE(children.size(), std::size_t(1));
+}
+
+void TestTagManager::aiTagsInModelOrder_usesCachedAnalysis()
+{
+    QTemporaryDir dir;
+    TagManager tm;
+    tm.loadTags(dir.path().toStdString());
+    const QString f = dir.path() + QStringLiteral("/a.py");
+    for (const QString &t : {QStringLiteral("Transformer"), QStringLiteral("SQL"), QStringLiteral("CNN")})
+        tm.addTag(f, QStringLiteral("[AI] ") + t, false);
+    tm.setFileContentHash(f, QStringLiteral("abc"), false);
+    tm.recordHashAnalysis(QStringLiteral("abc"),
+                          QJsonObject{{QStringLiteral("summary"), QStringLiteral("s")},
+                                      {QStringLiteral("tags"), QJsonArray{QStringLiteral("Transformer"),
+                                                                          QStringLiteral("SQL"),
+                                                                          QStringLiteral("CNN")}}}, false);
+    QCOMPARE(tm.aiTagsInModelOrder(f),
+             (QStringList{QStringLiteral("Transformer"), QStringLiteral("SQL"), QStringLiteral("CNN")}));
+
+    tm.removeTag(f, QStringLiteral("[AI] Transformer"));
+    tm.addTag(f, QStringLiteral("[AI] 手動"), false);
+    QCOMPARE(tm.aiTagsInModelOrder(f),
+             (QStringList{QStringLiteral("SQL"), QStringLiteral("CNN"), QStringLiteral("手動")}));
 }
 
 void TestTagManager::persistence_unicodeWorkspace()

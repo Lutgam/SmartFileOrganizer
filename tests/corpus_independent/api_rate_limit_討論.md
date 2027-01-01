@@ -1,0 +1,1 @@
+目前登入端點每分鐘限制同一 IP 最多 10 次請求，使用 Redis Sliding Window 實作；若超過門檻回傳 HTTP 429 並附上 Retry-After 標頭。

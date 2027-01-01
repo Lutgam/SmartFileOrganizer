@@ -1,0 +1,7 @@
+alert: KafkaConsumerLagHigh
+expr: kafka_consumergroup_lag > 10000
+for: 5m
+labels:
+  severity: warning
+annotations:
+  summary: "消費者群組累積延遲過高，請檢查下游寫入效能"

@@ -1,0 +1,4 @@
+x/16xw $rsp 檢視堆疊十六進位內容
+watch *0x7fffffffe120 設定硬體寫入觀察點
+set follow-fork-mode child 追蹤子行程除錯
+info threads 列出所有執行緒狀態。

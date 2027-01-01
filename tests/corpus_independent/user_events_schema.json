@@ -1,0 +1,1 @@
+{"type":"record","name":"UserEvent","fields":[{"name":"user_id","type":"string"},{"name":"event_type","type":"string"},{"name":"ts","type":"long"}]}

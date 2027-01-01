@@ -16,6 +16,9 @@ public:
     const QMap<QString, QStringList> &keywordMap() const { return m_keywordsByDrawer; }
 
     QString matchText(const QString &text) const;
+    /// One drawer for a file with these tags: each tag is matched on its own, then the
+    /// first drawer in drawerKeys() order wins. Misc only if no tag matched.
+    QString primaryDrawer(const QStringList &tags) const;
     QString normalizeDrawerKey(const QString &raw) const;
     bool isSyntheticDrawerFolderTag(const QString &tag) const;
 

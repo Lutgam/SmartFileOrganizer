@@ -1,0 +1,1 @@
+My fascination with distributed systems began during my undergraduate capstone project, where a single node failure crashed our campus ticketing prototype under peak traffic.

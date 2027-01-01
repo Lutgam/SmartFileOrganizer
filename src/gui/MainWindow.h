@@ -78,10 +78,9 @@ struct SemanticSearchWorkerResult {
 
 struct TagClusterWorkerResult {
     QHash<QString, QString> newAiTagToDrawerKey;
-    QString parseError;
-    QString rawLlmText;
-    bool parseOk = false;
-    bool rawIsLlmError = false;
+    /// Drawer of every file, keyed by its set of tags. Empty without an embedding model.
+    QHash<QString, QString> tagSetToDrawer;
+    quint64 workspaceEpochAtSubmit = 0;
 };
 
 /// Standalone full-workspace duplicate scan (size pre-filter, then SHA-256).
@@ -240,7 +239,7 @@ private:
     void updateFloatingQueueMonitor();
     void repositionFloatingQueueMonitor();
     void onSaveSemanticResultsAsAiCategory();
-    void applyTagClusterDrawerUi_commit(QHash<QString, QString> newMap);
+    void applyTagClusterDrawerUi_commit(const TagClusterWorkerResult &result);
     void loadAiUiDrawerAssignments();
     void saveAiUiDrawerAssignments() const;
     QString aiUiDrawerStorePath() const;
@@ -427,6 +426,18 @@ private:
     QSet<QString> m_semanticValidWorkspacePaths;
     QMap<int, QString> m_semanticSearchIdToPath;
     QHash<QString, QString> m_aiTagToDrawerKey;
+    QHash<QString, QString> m_tagSetToDrawer;
+    QSet<QString> m_userAssignedTags; ///< tags the user dragged into a drawer
+    bool m_tagClusterSilent = false;
+    QTimer *m_drawerClassifyTimer = nullptr;
+    QTimer *m_embeddingIdleTimer = nullptr;
+    void startTagClusterJob(bool silent);
+    /// Frees the embedding model after three idle minutes, like the chat model.
+    void restartEmbeddingIdleTimer();
+    /// Re-sorts tags and files into drawers shortly after analysis has finished.
+    void scheduleDrawerClassification();
+    void classifyBeforeArchiving(const QStringList &files);
+    QString archiveFolderForFile(const QString &path) const;
     SfDrawerCategoryLut m_categoryLut;
     /// While true, directory debounce must not refresh the file list (avoids racing semantic-search UI).
     bool m_semanticSearchUiApplying = false;

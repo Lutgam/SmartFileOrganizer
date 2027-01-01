@@ -1,0 +1,3 @@
+1. 數值欄位做 RobustScaler 處理離群值
+2. 類別變數改用 Target Encoding 避免維度爆炸
+3. 檢查時間序列切分是否造成資料洩漏（data leakage）。

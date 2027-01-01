@@ -766,6 +766,39 @@ void TagManager::setTags(const QString& filename, const std::vector<QString>& ta
     saveTags();
 }
 
+QStringList TagManager::aiTagsInModelOrder(const QString &filename) const
+{
+    QMutexLocker locker(&m_mutex);
+    const auto stored = m_fileToTags.find(filename);
+    if (stored == m_fileToTags.end())
+        return {};
+    std::set<QString> remaining;
+    for (const QString &tag : stored->second) {
+        if (hasAiPrefix(tag))
+            remaining.insert(tag);
+    }
+
+    QStringList out;
+    const auto hash = m_pathToContentHash.find(filename);
+    const auto cached = hash == m_pathToContentHash.end() ? m_hashAnalysisCache.end()
+                                                          : m_hashAnalysisCache.find(hash->second);
+    if (cached != m_hashAnalysisCache.end() && cached->second.is_object() && cached->second.contains("tags")) {
+        for (const auto &value : cached->second["tags"]) {
+            if (!value.is_string())
+                continue;
+            const QString tag = stripAiPrefix(QString::fromStdString(value.get<std::string>()));
+            const QString key = normalizeTag(QStringLiteral("[AI] ") + tag); // may map to a preset tag
+            if (stored->second.count(key)) {
+                out << tag;
+                remaining.erase(key);
+            }
+        }
+    }
+    for (const QString &tag : remaining) // added by hand, or no cached analysis
+        out << stripAiPrefix(tag);
+    return out;
+}
+
 std::vector<QString> TagManager::getAllTags() const {
     QMutexLocker locker(&m_mutex);
     std::vector<QString> result;

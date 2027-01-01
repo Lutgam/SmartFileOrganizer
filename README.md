@@ -16,20 +16,32 @@ SmartFile Organizer 是一款 **隱私優先（100% 本地運算）** 的 AI 檔
 - 程式碼層面可驗證：除「首次模型下載」外，**全程式零網路呼叫**
 - 無帳號、無訂閱、無遙測——離線環境可完整使用
 
-## 📊 量化評估（合成基準語料，100 檔 / 10 類別）
+## 📊 量化評估
 
-| 指標 | 數值 |
+**檔案會被歸到正確的資料夾嗎？** 歸檔時每個檔案只會進一個資料夾，這是最嚴格的算法：
+
+| 語料 | 關鍵字表（v1.1.0） | 語意分類（v1.1.0 之後） |
+|---|---|---|
+| 獨立考題：95 檔 / 19 類（Qwen 2.5 3B） | 37.9% | **62.1%** |
+| 合成基準：100 檔 / 10 類（Llama 3.1 8B） | 71.0% | **87.0%** |
+| 合成基準：100 檔 / 10 類（Qwen 2.5 3B） | 69.0% | **79.0%** |
+| 團隊真實檔案：26 檔（Llama 3.1 8B / Qwen 2.5 3B） | 46.2% / 46.2% | 46.2% / 50.0% |
+
+- 方法只用合成基準挑選。獨立考題由另一個 AI 出題，定案後才拿來測試。
+- 真實檔案幾乎沒有進步：剩下的錯誤多半是「內容」與「情境」的差別，例如專題報告的內容像商務文件，只有使用者知道它是作業。這類檔案請用「指定分類」，手動指定永遠優先。
+
+| 其他指標（合成基準，Apple M4） | 數值 |
 |---|---|
-| 抽屜分類正確率 | **86.0%** |
-| LLM 原始輸出 JSON 合法率 | **100%**（GBNF 約束解碼） |
-| 平均單檔分析時間 | ~10–20 秒（Apple M4） |
-| 峰值記憶體 | ~5.8 GB |
+| 任一標籤能找到正確分類 | 86.0%（Llama 3.1 8B）/ 80.0%（Qwen 2.5 3B） |
+| LLM 原始輸出 JSON 合法率 | 100%（GBNF 約束解碼） |
+| 平均單檔分析時間 | 約 21 秒（Llama 3.1 8B）/ 約 5 秒（Qwen 2.5 3B） |
+| 峰值記憶體 | 約 5.8 GB / 約 2.5 GB |
 
-> 重現方式：`./build/sfo_eval --generate /tmp/corpus && ./build/sfo_eval --run /tmp/corpus --model <model.gguf>`，報告輸出於 `corpus/eval_report.md`。框架同時支援匯入人工標註的真實檔案語料（編輯 `manifest.json` 即可）。
+> 重現方式：`./build/sfo_eval --generate /tmp/corpus && ./build/sfo_eval --run /tmp/corpus --model <model.gguf> --embedding-model <bge-m3.gguf>`。已經跑過的結果可以用 `--reroute eval_results.json` 在幾秒內重算分類。編輯 `manifest.json` 就能換成自己標註的檔案。
 
 ## ✨ 主要功能
 
-* **🧠 本地 AI 語意引擎** — llama.cpp + GBNF 約束解碼（語法錯誤的 JSON 物理上不可能出現），LUT 抽屜分類路由，使用者糾錯紀錄會以 few-shot 形式回饋給後續分析
+* **🧠 本地 AI 語意引擎** — llama.cpp + GBNF 約束解碼（語法錯誤的 JSON 物理上不可能出現），依整組標籤的語意（BGE-M3）判斷分類，沒有下載語意模型時改用關鍵字表；使用者糾錯紀錄會以 few-shot 形式回饋給後續分析
 * **🔎 向量語意搜尋** — 專用 embedding 模型（BGE-M3）對全工作區建立向量索引，自然語言搜尋不限檔案數量，索引持久化、跨次啟動累積
 * **🗂️ 自動規則引擎** — 確定性整理規則（資料夾／副檔名／檔名 → 加標籤／歸檔），套用前必先預覽
 * **🛡️ 資料安全** — 實體歸檔具備交易日誌（當機可復原）、10 層復原堆疊；檔案在外部被改名／搬移時以 content-hash 自動重新接回標籤
@@ -42,7 +54,7 @@ SmartFile Organizer 是一款 **隱私優先（100% 本地運算）** 的 AI 檔
 * **語言**: C++20
 * **AI**: llama.cpp（GGUF；聊天模型 + embedding 模型）
 * **持久化**: JSON metadata + QSettings + 二進位向量索引
-* **測試**: Qt Test（6 個測試套件），GitHub Actions CI（macOS、Windows、Linux 都會建置、跑測試並實際啟動程式）
+* **測試**: Qt Test（7 個測試套件），GitHub Actions CI（macOS、Windows、Linux 都會建置、跑測試並實際啟動程式）
 
 ## 🏗️ 架構
 
@@ -53,7 +65,8 @@ graph TD
     subgraph Core[sfo_core 靜態庫]
         TM[TagManager<br/>雙向索引 + content-hash]
         DP[DocumentParser<br/>PDF/Office/純文字抽取]
-        LUT[DrawerCategoryLut<br/>抽屜分類路由]
+        DC[DrawerClassifier<br/>語意分類]
+        LUT[DrawerCategoryLut<br/>關鍵字分類（備援）]
         ARE[AutoRuleEngine<br/>確定性規則]
         AJS[AiJsonSanitizer<br/>LLM 輸出語意防護]
     end
