@@ -1,0 +1,1 @@
+升級 Flutter 3.24 後，舊版 connectivity_plus 與 Gradle 8.4 衝突，需於 android/build.gradle 調整 Kotlin 版本至 1.9.22 並執行 flutter clean。

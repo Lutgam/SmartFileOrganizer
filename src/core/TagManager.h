@@ -41,6 +41,10 @@ public:
     void deleteTag(const QString& tag);
     void mergeTag(const QString& oldTag, const QString& newTag, bool saveImmediately = true);
     std::vector<QString> getTags(const QString& filename) const;
+    /// AI tags of a file without their prefix, in the order and spelling the model gave them
+    /// when its analysis is cached. Stored tags are sorted and lower-cased, which costs the
+    /// drawer classifier several points of accuracy.
+    QStringList aiTagsInModelOrder(const QString &filename) const;
     
     void setTags(const QString& filename, const std::vector<QString>& tags);
 

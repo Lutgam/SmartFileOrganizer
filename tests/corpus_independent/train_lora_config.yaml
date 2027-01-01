@@ -1,0 +1,8 @@
+model_name: meta-llama/Llama-3-8B
+quantization: 4bit
+lora_r: 16
+lora_alpha: 32
+learning_rate: 2e-4
+batch_size: 4
+epochs: 3
+warmup_steps: 100

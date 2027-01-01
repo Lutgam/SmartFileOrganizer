@@ -715,6 +715,8 @@ QString LanguageManager::getText(const QString &key) const {
                                    "name, or the file is in use:\n\n%2")
                   : QStringLiteral("有 %1 個檔案留在原處，因為目的地已有同名檔案，或檔案正在使用中：\n\n%2");
     }
+    if (key == QStringLiteral("classifying_files"))
+        return en ? QStringLiteral("Classifying files…") : QStringLiteral("正在判斷檔案分類…");
     if (key == QStringLiteral("analysis_engine_error")) {
         return en ? QStringLiteral("Analysis failed; the file was left unanalyzed")
                   : QStringLiteral("分析失敗，此檔案維持未分析狀態");

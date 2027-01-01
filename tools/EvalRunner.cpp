@@ -3,14 +3,20 @@
 //   sfo_eval --generate <corpus_dir>
 //       Write ~100 synthetic labelled files + manifest.json.
 //
-//   sfo_eval --run <corpus_dir> --model <model.gguf> [--limit N]
+//   sfo_eval --run <corpus_dir> --model <model.gguf> [--embedding-model <bge.gguf>] [--limit N]
 //       Analyze every manifest entry through the same pipeline the app uses
 //       (DocumentParser -> LlamaEngine::suggestTags -> drawer LUT routing) and
 //       write eval_results.json + eval_report.md with:
-//         - drawer routing accuracy
+//         - drawer routing accuracy, counting a file as correct if any tag (or the
+//           summary) leads to the expected drawer: can the user find it in the tag tree?
+//         - archive folder accuracy: is the single folder the file would be moved to the
+//           expected one? By keyword table and, with --embedding-model, by meaning.
 //         - expected-keyword hit rate
 //         - raw JSON validity rate (measures GBNF constrained decoding)
 //         - throughput (sec/file, files/min) and peak RSS
+//
+//   sfo_eval --reroute <eval_results.json> --embedding-model <bge.gguf>
+//       Recompute the archive folder accuracy from the tags of an earlier run.
 //
 // The manifest format doubles as the import format for hand-labelled real
 // corpora: point --run at any directory containing manifest.json.
@@ -26,11 +32,14 @@
 #include <QJsonObject>
 #include <QTextStream>
 
+#include "ai/EmbeddingEngine.h"
 #include "ai/LlamaEngine.h"
 #include "core/DocumentParser.h"
 #include "core/DrawerCategoryLut.h"
+#include "core/DrawerClassifier.h"
 
 #include <cstdio>
+#include <memory>
 
 #if defined(Q_OS_DARWIN) || defined(Q_OS_LINUX)
 #  include <sys/resource.h>
@@ -230,13 +239,65 @@ struct CaseResult {
     QString predictedDrawer;
     QStringList tags;
     QString summary;
+    QString keywordFolder;  ///< archive folder by keyword table
+    QString semanticFolder; ///< archive folder by embedding, empty without an embedding model
     bool drawerHit = false;
     bool keywordHit = false;
     bool rawJsonValid = false;
     double seconds = 0.0;
 };
 
-int runEval(const QString &corpusDir, const QString &modelPath, int limit)
+/// Embedding model plus the classifier that uses it, built once per run.
+class SemanticRouter
+{
+public:
+    bool load(const QString &modelPath)
+    {
+        return m_engine.loadModel(modelPath.toStdString()) && m_classifier.build();
+    }
+    QString drawerFor(const QStringList &tags) const { return m_classifier.bestDrawer(m_classifier.scores(tags)); }
+
+private:
+    EmbeddingEngine m_engine;
+    DrawerClassifier m_classifier{SfDrawerCategoryLut::builtinDefault(),
+                                  [this](const QString &text) { return m_engine.embedText(text); }};
+};
+
+int runReroute(const QString &resultsPath, const QString &embeddingModel)
+{
+    QFile f(resultsPath);
+    if (!f.open(QIODevice::ReadOnly)) {
+        fprintf(stderr, "Cannot open %s\n", qPrintable(resultsPath));
+        return 2;
+    }
+    const QJsonArray cases = QJsonDocument::fromJson(f.readAll()).object().value(QStringLiteral("cases")).toArray();
+    SemanticRouter router;
+    if (cases.isEmpty() || !router.load(embeddingModel)) {
+        fprintf(stderr, "No cases, or embedding model failed to load\n");
+        return 3;
+    }
+    const SfDrawerCategoryLut lut = SfDrawerCategoryLut::builtinDefault();
+    int byKeyword = 0, byMeaning = 0;
+    for (const QJsonValue &v : cases) {
+        const QJsonObject o = v.toObject();
+        const QString expected = o.value(QStringLiteral("expected_drawer")).toString();
+        QStringList tags;
+        for (const QJsonValue &t : o.value(QStringLiteral("tags")).toArray())
+            tags << t.toString();
+        const QString meaning = router.drawerFor(tags);
+        byKeyword += lut.primaryDrawer(tags) == expected;
+        byMeaning += meaning == expected;
+        if (meaning != expected)
+            printf("✗ %s  %s → %s  [%s]\n", qPrintable(o.value(QStringLiteral("path")).toString()),
+                   qPrintable(expected), qPrintable(meaning), qPrintable(tags.join(QStringLiteral(", "))));
+    }
+    const int n = static_cast<int>(cases.size());
+    printf("歸檔資料夾正確率：關鍵字表 %d/%d (%.1f%%)，語意分類 %d/%d (%.1f%%)\n", byKeyword, n,
+           100.0 * byKeyword / n, byMeaning, n, 100.0 * byMeaning / n);
+    return 0;
+}
+
+int runEval(const QString &corpusDir, const QString &modelPath, const QString &embeddingModel, int limit)
 {
     QDir dir(corpusDir);
     QFile mf(dir.filePath(QStringLiteral("manifest.json")));
@@ -259,6 +320,14 @@ int runEval(const QString &corpusDir, const QString &modelPath, int limit)
     }
 
     const SfDrawerCategoryLut lut = SfDrawerCategoryLut::builtinDefault();
+    std::unique_ptr<SemanticRouter> router;
+    if (!embeddingModel.isEmpty()) {
+        router = std::make_unique<SemanticRouter>();
+        if (!router->load(embeddingModel)) {
+            fprintf(stderr, "Embedding model load failed\n");
+            return 3;
+        }
+    }
     std::vector<CaseResult> results;
     QElapsedTimer total;
     total.start();
@@ -329,6 +398,10 @@ int runEval(const QString &corpusDir, const QString &modelPath, int limit)
             r.drawerHit = true;
         }
 
+        r.keywordFolder = lut.primaryDrawer(r.tags);
+        if (router)
+            r.semanticFolder = router->drawerFor(r.tags);
+
         for (const QString &kw : keywords) {
             for (const QString &tag : r.tags) {
                 if (tag.contains(kw, Qt::CaseInsensitive)) {
@@ -358,12 +431,14 @@ int runEval(const QString &corpusDir, const QString &modelPath, int limit)
     }
 
     const double totalSec = total.elapsed() / 1000.0;
-    int drawerHits = 0, kwHits = 0, jsonValid = 0;
+    int drawerHits = 0, kwHits = 0, jsonValid = 0, keywordFolderHits = 0, semanticFolderHits = 0;
     double sumSec = 0;
     for (const CaseResult &r : results) {
         drawerHits += r.drawerHit ? 1 : 0;
         kwHits += r.keywordHit ? 1 : 0;
         jsonValid += r.rawJsonValid ? 1 : 0;
+        keywordFolderHits += r.keywordFolder == r.expectedDrawer;
+        semanticFolderHits += r.semanticFolder == r.expectedDrawer;
         sumSec += r.seconds;
     }
     const int n = static_cast<int>(results.size());
@@ -383,6 +458,9 @@ int runEval(const QString &corpusDir, const QString &modelPath, int limit)
             o.insert(QStringLiteral("expected_drawer"), r.expectedDrawer);
             o.insert(QStringLiteral("predicted_drawer"), r.predictedDrawer);
             o.insert(QStringLiteral("drawer_hit"), r.drawerHit);
+            o.insert(QStringLiteral("archive_folder_keyword"), r.keywordFolder);
+            if (router)
+                o.insert(QStringLiteral("archive_folder_semantic"), r.semanticFolder);
             o.insert(QStringLiteral("keyword_hit"), r.keywordHit);
             o.insert(QStringLiteral("raw_json_valid"), r.rawJsonValid);
             o.insert(QStringLiteral("seconds"), r.seconds);
@@ -393,6 +471,9 @@ int runEval(const QString &corpusDir, const QString &modelPath, int limit)
         QJsonObject root;
         root.insert(QStringLiteral("cases"), arr);
         root.insert(QStringLiteral("drawer_accuracy_pct"), drawerAcc);
+        root.insert(QStringLiteral("archive_folder_keyword_pct"), 100.0 * keywordFolderHits / n);
+        if (router)
+            root.insert(QStringLiteral("archive_folder_semantic_pct"), 100.0 * semanticFolderHits / n);
         root.insert(QStringLiteral("keyword_hit_rate_pct"), kwRate);
         root.insert(QStringLiteral("raw_json_valid_rate_pct"), jsonRate);
         root.insert(QStringLiteral("avg_seconds_per_file"), avgSec);
@@ -411,10 +492,13 @@ int runEval(const QString &corpusDir, const QString &modelPath, int limit)
             QTextStream ts(&rf);
             ts << "# SmartFile Organizer 量化評估報告\n\n";
             ts << "- 模型: `" << QFileInfo(modelPath).fileName() << "`\n";
-            ts << "- 樣本數: " << n << " 個含正解標註的檔案(10 類別)\n";
+            ts << "- 樣本數: " << n << " 個含正解標註的檔案\n";
             ts << "- 執行環境: 本地推論(零雲端、零網路)\n\n";
             ts << "| 指標 | 數值 |\n|---|---|\n";
-            ts << "| 抽屜分類正確率 | **" << QString::number(drawerAcc, 'f', 1) << "%** (" << drawerHits << "/" << n << ") |\n";
+            ts << "| 抽屜分類正確率(任一標籤命中) | **" << QString::number(drawerAcc, 'f', 1) << "%** (" << drawerHits << "/" << n << ") |\n";
+            ts << "| 歸檔資料夾正確率(關鍵字表) | " << QString::number(100.0 * keywordFolderHits / n, 'f', 1) << "% |\n";
+            if (router)
+                ts << "| 歸檔資料夾正確率(語意分類) | " << QString::number(100.0 * semanticFolderHits / n, 'f', 1) << "% |\n";
             ts << "| 預期關鍵字命中率 | " << QString::number(kwRate, 'f', 1) << "% |\n";
             ts << "| LLM 原始輸出 JSON 合法率 | " << QString::number(jsonRate, 'f', 1) << "% (GBNF 約束解碼) |\n";
             ts << "| 平均單檔分析時間 | " << QString::number(avgSec, 'f', 2) << " 秒 |\n";
@@ -446,7 +530,10 @@ int runEval(const QString &corpusDir, const QString &modelPath, int limit)
 
     printf("\n=== 評估完成 ===\n");
     printf("抽屜分類正確率: %.1f%% (%d/%d)\n", drawerAcc, drawerHits, n);
-    printf("關鍵字命中率:   %.1f%%\n", kwRate);
+    printf("歸檔資料夾:     關鍵字表 %.1f%%", 100.0 * keywordFolderHits / n);
+    if (router)
+        printf("，語意分類 %.1f%%", 100.0 * semanticFolderHits / n);
+    printf("\n關鍵字命中率:   %.1f%%\n", kwRate);
     printf("JSON 合法率:    %.1f%%\n", jsonRate);
     printf("平均單檔:       %.2f 秒 (%.1f 檔/分鐘)\n", avgSec, filesPerMin);
     if (rssMb > 0)
@@ -474,17 +561,25 @@ int main(int argc, char *argv[])
     parser.addOption(optRun);
     parser.addOption(optModel);
     parser.addOption(optLimit);
+    const QCommandLineOption optEmbedding(QStringLiteral("embedding-model"), QStringLiteral("GGUF embedding model for classification by meaning"), QStringLiteral("path"));
+    const QCommandLineOption optReroute(QStringLiteral("reroute"), QStringLiteral("Recompute folder accuracy from an eval_results.json"), QStringLiteral("file"));
+    parser.addOption(optEmbedding);
+    parser.addOption(optReroute);
     parser.process(app);
 
     if (parser.isSet(optGenerate))
         return generateCorpus(parser.value(optGenerate)) ? 0 : 1;
+
+    if (parser.isSet(optReroute))
+        return runReroute(parser.value(optReroute), parser.value(optEmbedding));
 
     if (parser.isSet(optRun)) {
         if (!parser.isSet(optModel)) {
             fprintf(stderr, "--run requires --model <model.gguf>\n");
             return 1;
         }
-        return runEval(parser.value(optRun), parser.value(optModel), parser.value(optLimit).toInt());
+        return runEval(parser.value(optRun), parser.value(optModel), parser.value(optEmbedding),
+                       parser.value(optLimit).toInt());
     }
 
     parser.showHelp(1);

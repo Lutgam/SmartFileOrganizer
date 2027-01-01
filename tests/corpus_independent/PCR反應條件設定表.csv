@@ -1,0 +1,5 @@
+步驟,溫度(°C),時間,循環數
+Initial Denaturation,95,180s,1
+Denaturation,95,30s,35
+Annealing,58,30s,35
+Extension,72,60s,35

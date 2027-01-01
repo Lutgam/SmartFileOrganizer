@@ -63,6 +63,8 @@ add_library(sfo_core STATIC
     src/core/TagManager.h
     src/core/DrawerCategoryLut.cpp
     src/core/DrawerCategoryLut.h
+    src/core/DrawerClassifier.cpp
+    src/core/DrawerClassifier.h
     src/core/AutoRuleEngine.cpp
     src/core/AutoRuleEngine.h
     src/core/DocumentParser.cpp
@@ -162,4 +164,5 @@ if (Qt6Test_FOUND)
     sfo_add_test(test_aijson)
     sfo_add_test(test_autorules)
     sfo_add_test(test_safefileops)
+    sfo_add_test(test_drawerclassifier)
 endif()

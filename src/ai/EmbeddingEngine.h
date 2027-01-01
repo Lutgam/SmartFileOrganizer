@@ -19,6 +19,7 @@ public:
 
     bool loadModel(const std::string &modelPath);
     bool isModelLoaded() const;
+    void unload();
     int dimension() const;
 
     /// Embed UTF-8 text (truncated to the model context). Empty vector on failure.
@@ -28,7 +29,6 @@ public:
     static float similarity(const QVector<float> &a, const QVector<float> &b);
 
 private:
-    void unload();
 
     mutable QRecursiveMutex m_mutex;
     llama_model *m_model = nullptr;

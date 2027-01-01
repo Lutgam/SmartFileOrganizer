@@ -83,6 +83,7 @@
 #include "SettingsDialog.h"
 #include "ModelDownloadDialog.h"
 #include "RulesDialog.h"
+#include "core/DrawerClassifier.h"
 #include "core/PathUtils.h"
 #include "core/SafeFileOps.h"
 
@@ -133,6 +134,8 @@ static bool sfRunningOnBattery()
 #include <QJsonParseError>
 
 #include <QCryptographicHash>
+#include <QEventLoop>
+#include <QProgressDialog>
 #include <QSaveFile>
 #include <QSettings>
 #include <QThreadPool>
@@ -1161,31 +1164,113 @@ static QString sfHeuristicDrawerKeyForAiTag(const QString &rawAiTag)
     return sfActiveDrawerCategoryLut().matchText(core);
 }
 
-static TagClusterWorkerResult sfRunHeuristicTagClusterJob(TagManager *tm, QMutex *mx)
+/// The tags that say what a file is about, in the order the model gave them. Leaves out drawer
+/// names assigned by hand and the placeholder used when the model returned nothing usable.
+static QStringList sfClassifiableTags(const TagManager *tm, const QString &path)
 {
-    QThread::msleep(800);
-    TagClusterWorkerResult r;
-    r.parseOk = true;
-    r.rawLlmText = QStringLiteral("(rule-based tag clustering)");
-    if (!tm || !mx)
-        return r;
+    static const QSet<QString> kPlaceholders = {QStringLiteral("需手動分類"),
+                                                QStringLiteral("needs manual classification"),
+                                                QStringLiteral("通用文件")};
+    QStringList tags = tm->aiTagsInModelOrder(path);
+    tags.removeIf([](const QString &tag) {
+        return kPlaceholders.contains(tag.trimmed().toLower())
+               || sfIsSyntheticAiDrawerFolderTag(QStringLiteral("[AI] ") + tag);
+    });
+    return tags;
+}
 
-    QStringList leafTags;
-    {
-        QMutexLocker locker(mx);
-        for (const QString &t : tm->getAllTags()) {
-            const QString tt = t.trimmed();
-            if (!TagManager::hasAiPrefix(tt)) continue;
-            if (sfIsSyntheticAiDrawerFolderTag(tt)) continue;
-            leafTags.append(tt);
+static QString sfTagSetKey(const QStringList &tags)
+{
+    return tags.join(QLatin1Char('\n'));
+}
+
+struct TagClusterJob {
+    TagManager *tagManager = nullptr;
+    EmbeddingEngine *engine = nullptr;
+    QString embeddingModel; ///< empty: keyword table only
+    QHash<QString, QString> userAssigned;
+    const std::atomic<uint64_t> *liveEpoch = nullptr;
+    quint64 epoch = 0;
+
+    bool cancelled() const { return liveEpoch->load(std::memory_order_acquire) != epoch; }
+    TagClusterWorkerResult run() const;
+    void classifyByMeaning(const std::vector<QString> &paths, TagClusterWorkerResult *out) const;
+};
+
+TagClusterWorkerResult TagClusterJob::run() const
+{
+    TagClusterWorkerResult out;
+    out.workspaceEpochAtSubmit = epoch;
+    for (const QString &tag : tagManager->getAllTags()) {
+        const QString t = tag.trimmed();
+        if (TagManager::hasAiPrefix(t) && !sfIsSyntheticAiDrawerFolderTag(t))
+            out.newAiTagToDrawerKey.insert(t, sfHeuristicDrawerKeyForAiTag(t));
+    }
+    if (!embeddingModel.isEmpty())
+        classifyByMeaning(tagManager->taggedFilePaths(), &out);
+    for (auto it = userAssigned.constBegin(); it != userAssigned.constEnd(); ++it) {
+        if (out.newAiTagToDrawerKey.contains(it.key()))
+            out.newAiTagToDrawerKey.insert(it.key(), it.value());
+    }
+    return out;
+}
+
+void TagClusterJob::classifyByMeaning(const std::vector<QString> &paths, TagClusterWorkerResult *out) const
+{
+    if (!engine->isModelLoaded() && !engine->loadModel(embeddingModel.toStdString()))
+        return;
+    DrawerClassifier classifier(sfActiveDrawerCategoryLut(),
+                                [this](const QString &text) { return engine->embedText(text); });
+
+    const QFileInfo model(embeddingModel);
+    const QString modelId = QStringLiteral("%1:%2").arg(model.fileName()).arg(model.size());
+    const QString cachePath = QDir(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation))
+                                  .filePath(QStringLiteral("drawer_prototypes.bin"));
+    QFile cached(cachePath);
+    if (!cached.open(QIODevice::ReadOnly) || !classifier.restore(cached.readAll(), modelId)) {
+        cached.close();
+        if (!classifier.build([this] { return cancelled(); }))
+            return;
+        QDir().mkpath(QFileInfo(cachePath).absolutePath());
+        QSaveFile store(cachePath);
+        if (store.open(QIODevice::WriteOnly)) {
+            store.write(classifier.save(modelId));
+            store.commit();
         }
     }
 
-    QHash<QString, QString> map;
-    for (const QString &tt : std::as_const(leafTags))
-        map.insert(tt, sfHeuristicDrawerKeyForAiTag(tt));
-    r.newAiTagToDrawerKey = std::move(map);
-    return r;
+    // A tag belongs where the files that carry it belong, so add up the scores of its files.
+    QHash<QString, QVector<float>> scoresOfTagSet;
+    QHash<QString, QPair<QVector<float>, int>> sumOfTag;
+    for (const QString &path : paths) {
+        if (cancelled())
+            return;
+        const QStringList tags = sfClassifiableTags(tagManager, path);
+        const QString key = sfTagSetKey(tags);
+        if (key.isEmpty())
+            continue;
+        auto known = scoresOfTagSet.find(key);
+        if (known == scoresOfTagSet.end())
+            known = scoresOfTagSet.insert(key, classifier.scores(tags));
+        const QVector<float> &scores = known.value();
+        if (scores.isEmpty())
+            continue;
+        out->tagSetToDrawer.insert(key, classifier.bestDrawer(scores));
+        for (const QString &tag : tagManager->getTags(path)) {
+            if (!out->newAiTagToDrawerKey.contains(tag))
+                continue;
+            auto &sum = sumOfTag[tag];
+            sum.first.resize(scores.size());
+            for (qsizetype i = 0; i < scores.size(); ++i)
+                sum.first[i] += scores[i];
+            ++sum.second;
+        }
+    }
+    for (auto it = sumOfTag.begin(); it != sumOfTag.end(); ++it) {
+        for (float &score : it.value().first)
+            score /= it.value().second;
+        out->newAiTagToDrawerKey.insert(it.key(), classifier.bestDrawer(it.value().first));
+    }
 }
 
 static QStringList orderedSystemTagWhitelistCanons()
@@ -5643,6 +5728,9 @@ void MainWindow::archiveFilesWithDialog(const QStringList &filesToMove)
         return;
     }
 
+    if (targetFolder == kArchiveAiDefaultMarker)
+        classifyBeforeArchiving(confirmedFiles);
+
     QList<QPair<QString, QString>> moveBatch;     // (newPath, oldPath) for undo
     QStringList notMoved;
 
@@ -5657,12 +5745,7 @@ void MainWindow::archiveFilesWithDialog(const QStringList &filesToMove)
 
         QString destFolder;
         if (targetFolder == kArchiveAiDefaultMarker) {
-            std::vector<QString> tagsForFile;
-            {
-                QMutexLocker locker(&tagMutex);
-                tagsForFile = tagManager.getTags(srcPath);
-            }
-            destFolder = sfPhysicalArchiveFolderNameFromAllFileTags(tagsForFile, m_aiTagToDrawerKey);
+            destFolder = archiveFolderForFile(srcPath);
         } else {
             destFolder = targetFolder.trimmed();
         }
@@ -7153,8 +7236,11 @@ void MainWindow::onAssignForceCategoryClicked()
     const QString tag = QStringLiteral("[AI] %1").arg(canon);
     {
         QMutexLocker locker(&tagMutex);
+        for (const QString &old : tagManager.getTags(fp)) { // one assignment per file
+            if (sfIsSyntheticAiDrawerFolderTag(old))
+                tagManager.removeTag(fp, old);
+        }
         tagManager.addTag(fp, tag, true);
-        tagManager.saveTags();
     }
     updateTagDisplayForFile(fp);
     updateTagList();
@@ -7373,6 +7459,8 @@ void MainWindow::onClearCorrectionLogsClicked()
 void MainWindow::loadAiUiDrawerAssignments()
 {
     m_aiTagToDrawerKey.clear();
+    m_tagSetToDrawer.clear();
+    m_userAssignedTags.clear();
     const QString p = aiUiDrawerStorePath();
     if (p.isEmpty() || !QFile::exists(p)) return;
     QFile f(p);
@@ -7386,6 +7474,20 @@ void MainWindow::loadAiUiDrawerAssignments()
         const QString v = sfNormalizePersistedDrawerValue(vRaw);
         if (!k.isEmpty() && !v.isEmpty()) m_aiTagToDrawerKey.insert(k, v);
     }
+
+    const QJsonObject sets = d.object().value(QStringLiteral("tagSetToDrawer")).toObject();
+    for (auto it = sets.begin(); it != sets.end(); ++it)
+        m_tagSetToDrawer.insert(it.key(), it.value().toString());
+    if (d.object().contains(QStringLiteral("userAssigned"))) {
+        for (const QJsonValue &v : d.object().value(QStringLiteral("userAssigned")).toArray())
+            m_userAssignedTags.insert(v.toString());
+    } else {
+        // Written by 1.1 or older: whatever the keyword table would not say was moved by hand.
+        for (auto it = m_aiTagToDrawerKey.constBegin(); it != m_aiTagToDrawerKey.constEnd(); ++it) {
+            if (sfHeuristicDrawerKeyForAiTag(it.key()) != it.value())
+                m_userAssignedTags.insert(it.key());
+        }
+    }
 }
 
 void MainWindow::saveAiUiDrawerAssignments() const
@@ -7398,9 +7500,16 @@ void MainWindow::saveAiUiDrawerAssignments() const
         inner.insert(it.key(), it.value());
     QJsonObject root;
     root.insert(QStringLiteral("tagToDrawer"), inner);
-    QFile f(p);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return;
+    QJsonObject sets;
+    for (auto it = m_tagSetToDrawer.constBegin(); it != m_tagSetToDrawer.constEnd(); ++it)
+        sets.insert(it.key(), it.value());
+    root.insert(QStringLiteral("tagSetToDrawer"), sets);
+    root.insert(QStringLiteral("userAssigned"),
+                QJsonArray::fromStringList(QStringList(m_userAssignedTags.begin(), m_userAssignedTags.end())));
+    QSaveFile f(p);
+    if (!f.open(QIODevice::WriteOnly)) return;
     f.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+    f.commit();
 }
 
 void MainWindow::refreshSemanticGlobalBanner()
@@ -7900,11 +8009,6 @@ void MainWindow::runHeroSemanticSearchQuery()
                                  LanguageManager::instance().getText(QStringLiteral("分析進行中，請稍後再試語意搜尋。")));
         return;
     }
-    if (m_consolidateWatcher && m_consolidateWatcher->isRunning()) {
-        QMessageBox::information(this, QStringLiteral("Smartflie"),
-                                 QStringLiteral("AI 標籤分類進行中，請稍後再試語意搜尋。"));
-        return;
-    }
     if (m_semanticSearchWatcher && m_semanticSearchWatcher->isRunning())
         return;
 
@@ -7952,6 +8056,7 @@ void MainWindow::runHeroSemanticSearchQuery()
 void MainWindow::onSemanticSearchFinished()
 {
     const QScopeGuard busyReset([this]() { setHeroSemanticBusy(false); });
+    restartEmbeddingIdleTimer();
 
     if (!m_semanticSearchWatcher)
         return;
@@ -8075,6 +8180,10 @@ void MainWindow::syncAiTagHierarchyFromTree()
     for (int ti = 0; ti < m_aiTagTreeWidget->topLevelItemCount(); ++ti)
         walk(m_aiTagTreeWidget->topLevelItem(ti));
 
+    for (auto it = rebuilt.constBegin(); it != rebuilt.constEnd(); ++it) {
+        if (m_aiTagToDrawerKey.value(it.key(), QStringLiteral("📦 雜項")) != it.value())
+            m_userAssignedTags.insert(it.key()); // moved by hand: automatic runs must keep it
+    }
     m_aiTagToDrawerKey = std::move(rebuilt);
     saveAiUiDrawerAssignments();
     updateTagList();
@@ -8653,15 +8762,9 @@ void MainWindow::analyzeFileForPath(const QString &absPath, bool forceColdArchiv
     }
 
     if (m_isBatchMode
-        && ((m_consolidateWatcher && m_consolidateWatcher->isRunning())
-            || (m_semanticSearchWatcher && m_semanticSearchWatcher->isRunning()))) {
+        && m_semanticSearchWatcher && m_semanticSearchWatcher->isRunning()) {
         m_analysisQueue.prepend(fp);
         QTimer::singleShot(1000, this, &MainWindow::processNextInQueue);
-        return;
-    }
-    if (m_consolidateWatcher && m_consolidateWatcher->isRunning()) {
-        QMessageBox::information(this, QStringLiteral("Smartflie"),
-                                 QStringLiteral("AI 標籤分類進行中，請稍後再試分析。"));
         return;
     }
     if (m_semanticSearchWatcher && m_semanticSearchWatcher->isRunning()) {
@@ -10142,6 +10245,7 @@ void MainWindow::onAnalysisFinished() {
     lblStatus->setText(LanguageManager::instance().getText(QStringLiteral("分析完成")));
 
     continueQueue();
+    scheduleDrawerClassification();
 
     m_currentAnalyzingFile.clear();
     refreshCurrentAnalysisTargetUi();
@@ -10150,44 +10254,118 @@ void MainWindow::onAnalysisFinished() {
     updateStartAnalysisButtonUi();
 }
 
-void MainWindow::generateTagFoldersWithAI() {
-    if (m_isConsolidatingTags) return;
-    if (watcher && watcher->isRunning()) {
-        QMessageBox::information(this, QStringLiteral("Smartflie"),
-                                 LanguageManager::instance().getText(
-                                     QStringLiteral("分析進行中，請稍後再試 AI 標籤分類。")));
-        return;
-    }
-    if (m_semanticSearchWatcher && m_semanticSearchWatcher->isRunning()) {
-        QMessageBox::information(this, QStringLiteral("Smartflie"),
-                                 QStringLiteral("語意搜尋進行中，請稍後再試 AI 標籤分類。"));
-        return;
-    }
+void MainWindow::generateTagFoldersWithAI()
+{
+    startTagClusterJob(/*silent=*/false);
+}
 
-    int aiLeafCount = 0;
-    {
-        QMutexLocker locker(&tagMutex);
-        for (const QString &t : tagManager.getAllTags()) {
-            const QString tt = t.trimmed();
-            if (!TagManager::hasAiPrefix(tt)) continue;
-            if (sfIsSyntheticAiDrawerFolderTag(tt)) continue;
-            ++aiLeafCount;
+void MainWindow::startTagClusterJob(bool silent)
+{
+    if (m_isConsolidatingTags) {
+        if (!silent) { // adopt the automatic run that is already in progress
+            m_tagClusterSilent = false;
+            updateAllTexts();
         }
+        return;
     }
-    if (aiLeafCount < 2) return;
+    if (!m_consolidateWatcher || rootPath.trimmed().isEmpty())
+        return;
+
+    TagClusterJob job;
+    job.tagManager = &tagManager;
+    job.embeddingModel = m_embeddingModelUnusable ? QString() : resolveEmbeddingModelPath();
+    if (!job.embeddingModel.isEmpty() && !m_embeddingEngine)
+        m_embeddingEngine = new EmbeddingEngine();
+    job.engine = m_embeddingEngine;
+    for (const QString &tag : std::as_const(m_userAssignedTags))
+        job.userAssigned.insert(tag, m_aiTagToDrawerKey.value(tag));
+    job.liveEpoch = &m_workspaceEpoch;
+    job.epoch = static_cast<quint64>(m_workspaceEpoch.load(std::memory_order_acquire));
 
     m_isConsolidatingTags = true;
-    updateAllTexts();
-
-    if (!m_consolidateWatcher) {
-        m_isConsolidatingTags = false;
+    m_tagClusterSilent = silent;
+    if (!silent)
         updateAllTexts();
-        return;
-    }
+    m_consolidateWatcher->setFuture(QtConcurrent::run([job]() { return job.run(); }));
+}
 
-    m_consolidateWatcher->setFuture(QtConcurrent::run(
-        [](TagManager *tm, QMutex *mx) -> TagClusterWorkerResult { return sfRunHeuristicTagClusterJob(tm, mx); },
-        &tagManager, &tagMutex));
+void MainWindow::restartEmbeddingIdleTimer()
+{
+    if (!m_embeddingIdleTimer) {
+        m_embeddingIdleTimer = new QTimer(this);
+        m_embeddingIdleTimer->setSingleShot(true);
+        m_embeddingIdleTimer->setInterval(3 * 60 * 1000);
+        connect(m_embeddingIdleTimer, &QTimer::timeout, this, [this]() {
+            if (m_isConsolidatingTags || (m_semanticSearchWatcher && m_semanticSearchWatcher->isRunning()))
+                m_embeddingIdleTimer->start();
+            else if (m_embeddingEngine)
+                m_embeddingEngine->unload(); // the next search or classification reloads it
+        });
+    }
+    m_embeddingIdleTimer->start();
+}
+
+void MainWindow::scheduleDrawerClassification()
+{
+    if (!m_drawerClassifyTimer) {
+        m_drawerClassifyTimer = new QTimer(this);
+        m_drawerClassifyTimer->setSingleShot(true);
+        connect(m_drawerClassifyTimer, &QTimer::timeout, this, [this]() {
+            if (m_isBatchMode || m_isConsolidatingTags || (watcher && watcher->isRunning()))
+                m_drawerClassifyTimer->start(5000); // once, after the whole batch
+            else
+                startTagClusterJob(/*silent=*/true);
+        });
+    }
+    m_drawerClassifyTimer->start(1500);
+}
+
+void MainWindow::classifyBeforeArchiving(const QStringList &files)
+{
+    if (!m_consolidateWatcher || m_embeddingModelUnusable || resolveEmbeddingModelPath().isEmpty())
+        return;
+    const bool missing = std::any_of(files.begin(), files.end(), [this](const QString &file) {
+        const QString key = sfTagSetKey(sfClassifiableTags(&tagManager, QDir::cleanPath(file)));
+        return !key.isEmpty() && !m_tagSetToDrawer.contains(key);
+    });
+    if (!missing)
+        return;
+
+    QProgressDialog progress(LanguageManager::instance().getText(QStringLiteral("classifying_files")), QString(), 0, 0,
+                             this);
+    progress.setWindowModality(Qt::WindowModal);
+    progress.show();
+    QEventLoop loop;
+    connect(m_consolidateWatcher, &QFutureWatcher<TagClusterWorkerResult>::finished, &loop, &QEventLoop::quit);
+    if (!m_isConsolidatingTags)
+        startTagClusterJob(/*silent=*/true);
+    if (m_isConsolidatingTags)
+        loop.exec();
+}
+
+QString MainWindow::archiveFolderForFile(const QString &path) const
+{
+    std::vector<QString> tags;
+    QString key;
+    {
+        QMutexLocker locker(&tagMutex);
+        tags = tagManager.getTags(path);
+        key = sfTagSetKey(sfClassifiableTags(&tagManager, path));
+    }
+    // What the user decided comes first: a drawer assigned to this file, then a tag they
+    // dragged into a drawer. After that the meaning of all tags, then the keyword table.
+    for (const QString &tag : tags) {
+        if (sfIsSyntheticAiDrawerFolderTag(tag))
+            return sfPhysicalArchiveFolderNameForPrimaryTag(tag, m_aiTagToDrawerKey);
+    }
+    for (const QString &tag : tags) {
+        if (m_userAssignedTags.contains(tag))
+            return sfPhysicalArchiveFolderNameForPrimaryTag(tag, m_aiTagToDrawerKey);
+    }
+    const QString drawer = m_tagSetToDrawer.value(key);
+    if (!drawer.isEmpty() && drawer != QStringLiteral("📦 雜項"))
+        return sanitizeTagFolderName(drawer);
+    return sfPhysicalArchiveFolderNameFromAllFileTags(tags, m_aiTagToDrawerKey);
 }
 
 static QString extractFirstBalancedJsonObject(const QString &rawIn)
@@ -10827,16 +11005,19 @@ static SemanticSearchWorkerResult sfRunSemanticSearchWorker(const QString &rootP
     return out;
 }
 
-void MainWindow::applyTagClusterDrawerUi_commit(QHash<QString, QString> newMap)
+void MainWindow::applyTagClusterDrawerUi_commit(const TagClusterWorkerResult &result)
 {
     try {
-        m_aiTagToDrawerKey.swap(newMap);
+        m_aiTagToDrawerKey = result.newAiTagToDrawerKey;
+        if (!result.tagSetToDrawer.isEmpty())
+            m_tagSetToDrawer = result.tagSetToDrawer;
         saveAiUiDrawerAssignments();
         if (m_systemTagListWidget && m_aiTagTreeWidget)
             updateTagList();
-        QMessageBox::information(
-            this, QStringLiteral("Smartflie"),
-            QStringLiteral("已套用 %1 個 AI 標籤的 UI 分類（未修改檔案標籤）。").arg(m_aiTagToDrawerKey.size()));
+        if (!m_tagClusterSilent)
+            QMessageBox::information(
+                this, QStringLiteral("Smartflie"),
+                QStringLiteral("已套用 %1 個 AI 標籤的 UI 分類（未修改檔案標籤）。").arg(m_aiTagToDrawerKey.size()));
     } catch (const std::exception &e) {
         QMessageBox::critical(this, QStringLiteral("Smartflie"),
                               QStringLiteral("套用 AI 分類 UI 時發生錯誤：%1")
@@ -10851,6 +11032,7 @@ void MainWindow::applyTagClusterDrawerUi_commit(QHash<QString, QString> newMap)
 
 void MainWindow::onTagFolderClustersFinished()
 {
+    restartEmbeddingIdleTimer();
     if (!m_consolidateWatcher) {
         m_isConsolidatingTags = false;
         updateAllTexts();
@@ -10871,18 +11053,9 @@ void MainWindow::onTagFolderClustersFinished()
         return;
     }
 
-    if (wr.rawIsLlmError || wr.rawLlmText.trimmed().startsWith(QStringLiteral("Error:"), Qt::CaseInsensitive)) {
+    if (wr.workspaceEpochAtSubmit != static_cast<quint64>(m_workspaceEpoch.load(std::memory_order_acquire))) {
         m_isConsolidatingTags = false;
         updateAllTexts();
-        qWarning() << "[tag-cluster] LLM error:" << wr.rawLlmText;
-        return;
-    }
-
-    if (!wr.parseOk) {
-        m_isConsolidatingTags = false;
-        updateAllTexts();
-        qWarning() << "[tag-cluster] JSON parse failed:"
-                     << (wr.parseError.isEmpty() ? QStringLiteral("Invalid JSON") : wr.parseError);
         return;
     }
 
@@ -10895,11 +11068,7 @@ void MainWindow::onTagFolderClustersFinished()
         tagManager.saveTags();
     }
 
-    QHash<QString, QString> newMap = wr.newAiTagToDrawerKey;
-    // Use `this` as receiver so the call is dropped if the window is destroyed before delivery.
-    QTimer::singleShot(0, this, [this, newMap = std::move(newMap)]() mutable {
-        applyTagClusterDrawerUi_commit(std::move(newMap));
-    });
+    applyTagClusterDrawerUi_commit(wr);
 }
 
 void MainWindow::removeGlobalTag() {
@@ -10989,6 +11158,7 @@ void MainWindow::removeGlobalTag() {
 
     if (TagManager::hasAiPrefix(tag)) {
         m_aiTagToDrawerKey.remove(tag);
+        m_userAssignedTags.remove(tag);
         saveAiUiDrawerAssignments();
     }
 

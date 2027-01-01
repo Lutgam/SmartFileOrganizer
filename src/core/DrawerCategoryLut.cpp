@@ -1,4 +1,5 @@
 #include "DrawerCategoryLut.h"
+#include <QSet>
 
 #include <QDir>
 #include <QFile>
@@ -266,6 +267,18 @@ QString SfDrawerCategoryLut::matchText(const QString &text) const
     }
     if (!bestDrawer.isEmpty())
         return bestDrawer;
+    return kMiscDrawer;
+}
+
+QString SfDrawerCategoryLut::primaryDrawer(const QStringList &tags) const
+{
+    QSet<QString> matched;
+    for (const QString &tag : tags)
+        matched.insert(matchText(tag));
+    for (const QString &drawer : m_drawerOrder) {
+        if (drawer != kMiscDrawer && matched.contains(drawer))
+            return drawer;
+    }
     return kMiscDrawer;
 }
 
