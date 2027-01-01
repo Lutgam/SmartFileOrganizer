@@ -56,6 +56,12 @@ jobs:
       - name: Run unit tests
         run: ctest --test-dir build -C Release --output-on-failure
 
+      # Qt Test prints nothing to a pipe on Windows, so write the details to files first.
+      - name: Show failed tests
+        if: failure() && runner.os == 'Windows'
+        run: |
+          for t in build/Release/test_*.exe; do "$t" -o "$t.txt,txt" || cat "$t.txt"; done
+
       - name: Start the app with a Chinese workspace path
         timeout-minutes: 3
         run: |

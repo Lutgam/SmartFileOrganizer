@@ -21,6 +21,17 @@ QString fileSha256(const QString &path)
     return hash.addData(&f) ? QString::fromLatin1(hash.result().toHex()) : QString();
 }
 
+/// Same value for every path that names the same file on disk.
+static QString fileIdentity(const QFileInfo &file)
+{
+    const QString path = file.canonicalFilePath(); // resolves links, and case on macOS
+#ifdef Q_OS_WIN
+    return path.toCaseFolded(); // Qt keeps the caller's spelling on Windows
+#else
+    return path;
+#endif
+}
+
 bool moveFile(const QString &from, const QString &to)
 {
     if (!QFileInfo(from).isFile() || QFileInfo::exists(to))
@@ -51,7 +62,7 @@ DuplicateSelection checkDuplicateSelection(const QStringList &selected,
     QHash<QString, QString> hashOf;              // selected path -> current content hash
     QHash<QString, QSet<QString>> filesByHash;   // current hash -> selected physical files
     for (const QString &path : selected) {
-        const QString file = QFileInfo(path).canonicalFilePath();
+        const QString file = fileIdentity(QFileInfo(path));
         const QString hash = fileSha256(path);
         selectedFiles.insert(file);
         hashOf.insert(path, hash);
@@ -63,7 +74,7 @@ DuplicateSelection checkDuplicateSelection(const QStringList &selected,
         bool remains = false;
         for (const QString &path : pathsByHash.value(it.key())) {
             const QFileInfo fi(path);
-            remains = remains || (!fi.isSymLink() && !selectedFiles.contains(fi.canonicalFilePath())
+            remains = remains || (!fi.isSymLink() && !selectedFiles.contains(fileIdentity(fi))
                                   && fileSha256(path) == it.key());
         }
         copyRemains.insert(it.key(), remains);
