@@ -19,8 +19,8 @@ namespace {
 constexpr const char kLlmUrl[] =
     "https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF/resolve/main/qwen2.5-3b-instruct-q4_k_m.gguf";
 constexpr const char kEmbeddingUrl[] =
-    "https://huggingface.co/CompendiumLabs/bge-m3-gguf/resolve/main/bge-m3-q4_k_m.gguf";
-constexpr qint64 kLlmMinBytes = 1500LL * 1024 * 1024;       // ~1.9 GB actual
+    "https://huggingface.co/gpustack/bge-m3-GGUF/resolve/main/bge-m3-Q4_K_M.gguf";
+constexpr qint64 kLlmMinBytes = 1500LL * 1024 * 1024;       // ~2.1 GB actual
 constexpr qint64 kEmbeddingMinBytes = 300LL * 1024 * 1024;  // ~440 MB actual
 } // namespace
 
@@ -76,11 +76,11 @@ ModelDownloadDialog::ModelDownloadDialog(const QString &destDir, QWidget *parent
     m_btnStart = new QPushButton(lm.getText(QStringLiteral("model_dl_start")), this);
     connect(m_btnStart, &QPushButton::clicked, this, [this]() {
         m_queue.clear();
-        if (m_chkLlm->isChecked()) {
+        if (m_chkLlm->isChecked() && m_downloadedLlmPath.isEmpty()) { // empty: not yet done in an earlier try
             m_queue.append({QStringLiteral("Qwen2.5-3B-Instruct"), QUrl(QString::fromLatin1(kLlmUrl)),
                             QStringLiteral("chat_model.gguf"), kLlmMinBytes, false});
         }
-        if (m_chkEmbedding->isChecked()) {
+        if (m_chkEmbedding->isChecked() && m_downloadedEmbeddingPath.isEmpty()) {
             m_queue.append({QStringLiteral("BGE-M3"), QUrl(QString::fromLatin1(kEmbeddingUrl)),
                             QStringLiteral("embedding_model.gguf"), kEmbeddingMinBytes, true});
         }
@@ -95,15 +95,38 @@ ModelDownloadDialog::ModelDownloadDialog(const QString &destDir, QWidget *parent
     btnRow->addWidget(m_btnStart);
 
     m_btnCancel = new QPushButton(lm.getText(QStringLiteral("model_dl_cancel")), this);
-    connect(m_btnCancel, &QPushButton::clicked, this, [this]() {
-        if (m_reply)
-            m_reply->abort();
-        reject();
-    });
+    connect(m_btnCancel, &QPushButton::clicked, this, &ModelDownloadDialog::reject);
     btnRow->addWidget(m_btnCancel);
     root->addLayout(btnRow);
 
     m_nam = new QNetworkAccessManager(this);
+}
+
+void ModelDownloadDialog::reject()
+{
+    if (m_reply)
+        m_reply->abort(); // runs onDownloadFinished(), which removes the partial file
+    QDialog::reject();
+}
+
+void ModelDownloadDialog::stopWithError(const QString &message)
+{
+    m_statusLabel->setText(message);
+    m_btnStart->setEnabled(true);
+    m_chkLlm->setEnabled(true);
+    m_chkEmbedding->setEnabled(true);
+}
+
+void ModelDownloadDialog::writeAvailableData()
+{
+    if (!m_outFile || !m_reply)
+        return;
+    const QByteArray chunk = m_reply->readAll();
+    m_sha256.addData(chunk);
+    if (m_outFile->write(chunk) != chunk.size() && !m_writeFailed) {
+        m_writeFailed = true; // typically a full disk
+        m_reply->abort();
+    }
 }
 
 void ModelDownloadDialog::appendLog(const QString &line)
@@ -139,7 +162,7 @@ void ModelDownloadDialog::startNextDownload()
 
     const DownloadItem &item = m_queue[m_currentIndex];
     if (!QDir().mkpath(m_destDir)) {
-        m_statusLabel->setText(QStringLiteral("❌ mkpath failed: %1").arg(m_destDir));
+        stopWithError(QStringLiteral("❌ mkpath failed: %1").arg(m_destDir));
         return;
     }
     const QString destPath = QDir(m_destDir).absoluteFilePath(item.destFileName);
@@ -147,9 +170,13 @@ void ModelDownloadDialog::startNextDownload()
 
     m_outFile = new QFile(tmpPath, this);
     if (!m_outFile->open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        m_statusLabel->setText(QStringLiteral("❌ cannot write: %1").arg(tmpPath));
+        m_outFile->deleteLater();
+        m_outFile = nullptr;
+        stopWithError(QStringLiteral("❌ cannot write: %1").arg(tmpPath));
         return;
     }
+    m_sha256.reset();
+    m_writeFailed = false;
 
     m_statusLabel->setText(
         LanguageManager::instance().getText(QStringLiteral("model_dl_downloading")).arg(item.label));
@@ -160,10 +187,7 @@ void ModelDownloadDialog::startNextDownload()
                      QNetworkRequest::NoLessSafeRedirectPolicy);
     m_reply = m_nam->get(req);
 
-    connect(m_reply, &QNetworkReply::readyRead, this, [this]() {
-        if (m_outFile && m_reply)
-            m_outFile->write(m_reply->readAll());
-    });
+    connect(m_reply, &QNetworkReply::readyRead, this, &ModelDownloadDialog::writeAvailableData);
     connect(m_reply, &QNetworkReply::downloadProgress, this, [this](qint64 got, qint64 total) {
         if (total > 0)
             m_progress->setValue(static_cast<int>(got * 100 / total));
@@ -178,53 +202,40 @@ void ModelDownloadDialog::onDownloadFinished()
     const QString destPath = QDir(m_destDir).absoluteFilePath(item.destFileName);
     const QString tmpPath = destPath + QStringLiteral(".part");
 
+    if (!m_writeFailed)
+        writeAvailableData();
+    bool complete = !m_writeFailed && m_reply && m_reply->error() == QNetworkReply::NoError;
     if (m_outFile) {
-        if (m_reply)
-            m_outFile->write(m_reply->readAll());
+        const qint64 announced =
+            m_reply ? m_reply->header(QNetworkRequest::ContentLengthHeader).toLongLong() : 0;
+        complete = m_outFile->flush() && complete && (announced <= 0 || m_outFile->size() == announced);
         m_outFile->close();
         m_outFile->deleteLater();
         m_outFile = nullptr;
     }
-
-    const bool netOk = m_reply && m_reply->error() == QNetworkReply::NoError;
     if (m_reply) {
         m_reply->deleteLater();
         m_reply = nullptr;
     }
 
-    if (!netOk) {
+    if (!complete) {
         QFile::remove(tmpPath);
-        m_statusLabel->setText(lm.getText(QStringLiteral("model_dl_failed")).arg(item.label));
-        m_btnStart->setEnabled(true);
-        m_chkLlm->setEnabled(true);
-        m_chkEmbedding->setEnabled(true);
+        stopWithError(lm.getText(QStringLiteral("model_dl_failed")).arg(item.label));
         return;
     }
-
     if (!looksLikeValidGguf(tmpPath, item.minExpectedBytes)) {
         QFile::remove(tmpPath);
-        m_statusLabel->setText(lm.getText(QStringLiteral("model_dl_verify_failed")).arg(item.label));
-        m_btnStart->setEnabled(true);
-        m_chkLlm->setEnabled(true);
-        m_chkEmbedding->setEnabled(true);
+        stopWithError(lm.getText(QStringLiteral("model_dl_verify_failed")).arg(item.label));
         return;
     }
 
-    // Verified: atomically move into place and record checksum for the log.
     QFile::remove(destPath);
-    QFile::rename(tmpPath, destPath);
-
-    QString shaHex;
-    {
-        QFile f(destPath);
-        if (f.open(QIODevice::ReadOnly)) {
-            QCryptographicHash h(QCryptographicHash::Sha256);
-            if (h.addData(&f))
-                shaHex = QString::fromLatin1(h.result().toHex().left(16));
-        }
+    if (!QFile::rename(tmpPath, destPath)) {
+        stopWithError(QStringLiteral("❌ cannot write: %1").arg(destPath));
+        return;
     }
     appendLog(QStringLiteral("✅ %1 → %2 (GGUF OK, sha256:%3…)")
-                  .arg(item.label, destPath, shaHex));
+                  .arg(item.label, destPath, QString::fromLatin1(m_sha256.result().toHex().left(16))));
 
     QSettings s;
     if (item.isEmbedding) {

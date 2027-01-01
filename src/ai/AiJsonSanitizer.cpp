@@ -197,11 +197,9 @@ std::string ensureSuggestTagsJson(const std::string &raw, const std::string &rej
   const QString llmOutputString = QString::fromStdString(raw).trimmed();
   if (llmOutputString.isEmpty())
     return suggestTagsFailsafeJson();
-  if (llmOutputString.startsWith(QStringLiteral("Error:"), Qt::CaseInsensitive)) {
-    if (llmOutputString.startsWith(QStringLiteral("Error: Cancelled"), Qt::CaseInsensitive))
-      return raw;
-    return suggestTagsFailsafeJson();
-  }
+  // Engine failures are not analysis results: callers must see them so they are not stored.
+  if (llmOutputString.startsWith(QStringLiteral("Error:"), Qt::CaseInsensitive))
+    return raw;
 
   QString rawResponse = brutalExtractJsonFromLlmResponse(llmOutputString);
 

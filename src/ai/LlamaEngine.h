@@ -4,6 +4,7 @@
 #include "llama.h"
 #include <QObject>
 #include <QTimer>
+#include <QMutex>
 #include <QRecursiveMutex>
 #include <QString>
 #include <atomic>
@@ -18,11 +19,12 @@ public:
     ~LlamaEngine() override;
 
     bool loadModel(const std::string& modelPath);
-    bool isModelLoaded() const;
+    /// True once a model has loaded successfully. Stays true after the idle timer frees its
+    /// memory, because the next inference reloads it. Never blocks.
+    bool isModelLoaded() const { return m_modelUsable.load(std::memory_order_acquire); }
 
     static constexpr int kMaxNewTokensDefault = 128;
     static constexpr int kMaxNewTokensSemanticRetriever = 150;
-    static constexpr int kMaxNewTokensTagClusterJson = 400;
     static constexpr int kMaxNewTokensSuggestTagsJson = 600;
 
     std::string generateResponse(const std::string &prompt, int maxNewTokens = kMaxNewTokensDefault);
@@ -45,6 +47,7 @@ private:
     friend struct InferenceGuard;
     bool loadModelImpl(const std::string &modelPath);
     void unloadModel();
+    void freeModel(); ///< caller holds m_mutex
     bool ensureModelLoaded();
     void stopIdleTimerAsync();
     void startIdleTimerAsync();
@@ -65,6 +68,7 @@ private:
 
     QTimer* idleTimer = nullptr;
     std::string m_modelPath;
+    std::atomic<bool> m_modelUsable{false};
     int m_activeInferences = 0;
     mutable QRecursiveMutex m_mutex;
 
@@ -73,6 +77,8 @@ private:
     std::atomic<bool>* m_cancelFlag = nullptr; // Points to MainWindow's flag (not owned)
     QString m_lastRawSuggestTags;
 
+    /// Separate from m_mutex, which is held for a whole inference and would stall the UI.
+    mutable QMutex m_languageMutex;
     QString m_currentLanguage = QStringLiteral("zh_TW");
 };
 

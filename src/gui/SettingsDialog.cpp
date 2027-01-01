@@ -1,4 +1,5 @@
 #include "SettingsDialog.h"
+#include "core/PathUtils.h"
 
 #include "LanguageManager.h"
 
@@ -37,17 +38,9 @@ static constexpr const char *kSettingsScheduleEnd = "analysis/schedule_end_time"
 
 QString defaultBundledModelPath()
 {
-    const QString appDir = QCoreApplication::applicationDirPath();
-    const QString candidates[] = {
-        QDir(appDir).filePath(QStringLiteral("assets/models/chat_model.gguf")),
-        QDir(appDir).filePath(QStringLiteral("../assets/models/chat_model.gguf")),
-    };
-    for (const QString &p : candidates) {
-        const QString clean = QDir::cleanPath(p);
-        if (QFile::exists(clean))
-            return clean;
-    }
-    return QDir::cleanPath(QDir(appDir).filePath(QStringLiteral("assets/models/chat_model.gguf")));
+    const QString installed = PathUtils::findInstalledModel(QStringLiteral("chat_model.gguf"));
+    return installed.isEmpty() ? QDir(PathUtils::modelDownloadDir()).filePath(QStringLiteral("chat_model.gguf"))
+                               : installed;
 }
 } // namespace
 

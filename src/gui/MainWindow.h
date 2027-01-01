@@ -71,7 +71,9 @@ struct SemanticSearchWorkerResult {
     /// Embedding-based search (vector index over the whole workspace).
     bool usedEmbeddings = false;
     int searchedFileCount = 0;
-    QHash<QString, QVector<float>> newEmbeddings; // key: content hash or "p:"+path
+    QHash<QString, QVector<float>> newEmbeddings; // key: SHA-1 of the embedded text
+    QSet<QString> embeddingKeysInUse;
+    bool embeddingModelUnusable = false;
 };
 
 struct TagClusterWorkerResult {
@@ -115,7 +117,8 @@ protected:
         const QString parentPath = QDir::cleanPath(fsModel->filePath(sourceParent));
 
         // If listing is under the workspace parent, only allow the workspace itself.
-        if (parentPath == m_workspaceParent) {
+        // (A drive root is its own parent and needs no filtering.)
+        if (parentPath == m_workspaceParent && m_workspaceParent != m_workspaceRoot) {
             const QModelIndex index = fsModel->index(sourceRow, 0, sourceParent);
             const QString itemPath = QDir::cleanPath(fsModel->filePath(index));
             return itemPath == m_workspaceRoot;
@@ -390,9 +393,11 @@ private:
 
     /// Dedicated embedding model + persisted vector index for semantic search.
     EmbeddingEngine *m_embeddingEngine = nullptr;
-    QHash<QString, QVector<float>> m_embeddingByHash; // content-hash (or "p:"+path) → L2-normalized vector
+    QHash<QString, QVector<float>> m_embeddingByHash; // SHA-1 of embedded text → L2-normalized vector
     bool m_embeddingIndexLoaded = false;
-    bool ensureEmbeddingEngineLoaded();
+    bool m_embeddingModelUnusable = false;
+    /// Files the engine could not process; skipped by automatic runs until the next manual start.
+    QSet<QString> m_engineFailedPaths;
     QString embeddingIndexFilePath() const;
     void loadEmbeddingIndexFromDisk();
     void saveEmbeddingIndexToDisk() const;
@@ -585,7 +590,10 @@ private:
     /// Crash-safe move journal: written before each file move, deleted after the
     /// transaction commits; offered for rollback on next workspace open.
     QString archiveJournalAbsPath() const;
-    void writeArchiveJournalFile(const QList<QPair<QString, QString>> &fromToPairs);
+    /// Journals, moves and re-tags one file. Never overwrites; false if the file stayed put.
+    bool moveFileWithJournal(const QString &from, const QString &to);
+    void reportUnmovedFiles(const QStringList &paths);
+    void archiveFilesWithDialog(const QStringList &filesToMove);
     void clearArchiveJournalFile();
     void recoverPendingArchiveJournal();
 

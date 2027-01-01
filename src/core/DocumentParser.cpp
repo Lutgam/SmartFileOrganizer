@@ -13,12 +13,12 @@
 #include <QMimeType>
 #include <QRegularExpression>
 #include <QSet>
+#include <QStringConverter>
 #include <QStringList>
 #include <QThread>
 #include <QXmlStreamReader>
-#include <filesystem>
-#include <iostream>
 #include <algorithm>
+#include <cstring>
 
 #if defined(HAVE_QT_PDF)
 #include <QPdfDocument>
@@ -28,11 +28,75 @@
 #include <poppler-qt6.h>
 #endif
 
-namespace fs = std::filesystem;
+namespace {
 
-// Forward decl: helpers defined below
-static std::string extractZipEntryQ(const QString &zipPath, const std::string &entryName);
-static std::string extractZipEntry(const std::string &zipPath, const std::string &entryName);
+/// Read-only view of a ZIP container (OOXML, ODF, EPUB). The file is memory-mapped, so
+/// large decks are not copied into RAM just to read a few XML parts.
+class ZipReader
+{
+public:
+    explicit ZipReader(const QString &path) : m_file(path)
+    {
+        std::memset(&m_zip, 0, sizeof(m_zip));
+        if (!m_file.open(QIODevice::ReadOnly) || m_file.size() <= 0)
+            return;
+        const qint64 size = m_file.size();
+        uchar *data = m_file.map(0, size);
+        if (!data) {
+            m_copy = m_file.readAll();
+            data = reinterpret_cast<uchar *>(m_copy.data());
+        }
+        m_open = mz_zip_reader_init_mem(&m_zip, data, static_cast<size_t>(size), 0);
+    }
+    ~ZipReader()
+    {
+        if (m_open)
+            mz_zip_reader_end(&m_zip);
+    }
+    ZipReader(const ZipReader &) = delete;
+    ZipReader &operator=(const ZipReader &) = delete;
+
+    bool isOpen() const { return m_open; }
+
+    QStringList entryNames()
+    {
+        QStringList names;
+        const int count = m_open ? static_cast<int>(mz_zip_reader_get_num_files(&m_zip)) : 0;
+        for (int i = 0; i < count; ++i) {
+            mz_zip_archive_file_stat st{};
+            if (mz_zip_reader_file_stat(&m_zip, static_cast<mz_uint>(i), &st))
+                names << QString::fromUtf8(st.m_filename);
+        }
+        return names;
+    }
+
+    /// Decompressed bytes of one entry; empty if it is missing, damaged or implausibly large.
+    QByteArray read(const QString &entryName)
+    {
+        if (!m_open)
+            return {};
+        const int index = mz_zip_reader_locate_file(&m_zip, entryName.toUtf8().constData(), nullptr, 0);
+        mz_zip_archive_file_stat st{};
+        if (index < 0 || !mz_zip_reader_file_stat(&m_zip, static_cast<mz_uint>(index), &st)
+            || st.m_uncomp_size > kMaxEntryBytes)
+            return {};
+        QByteArray out(static_cast<qsizetype>(st.m_uncomp_size), Qt::Uninitialized);
+        if (!mz_zip_reader_extract_to_mem(&m_zip, static_cast<mz_uint>(index), out.data(),
+                                          static_cast<size_t>(out.size()), 0))
+            return {};
+        return out;
+    }
+
+private:
+    static constexpr mz_uint64 kMaxEntryBytes = 64ull * 1024 * 1024;
+
+    QFile m_file;
+    QByteArray m_copy;
+    mz_zip_archive m_zip;
+    bool m_open = false;
+};
+
+} // namespace
 
 /// Strip XML/HTML-like tags and collapse whitespace; removes stray '<' '>' for AI-safe plain text.
 static QString cleanseXmlTagNoise(const QString &raw)
@@ -50,86 +114,60 @@ static QString cleanseXmlTagNoise(const QString &raw)
 
 static QString extractOdfViaCleansedContentXml(const QString &abs)
 {
-    try {
-        const std::string xmlContent = extractZipEntryQ(abs, "content.xml");
-        if (xmlContent.rfind("DEBUG:", 0) == 0 || xmlContent.empty())
-            return QString();
-        return cleanseXmlTagNoise(QString::fromStdString(xmlContent)).trimmed();
-    } catch (...) {
-        return QString();
-    }
+    return cleanseXmlTagNoise(QString::fromUtf8(ZipReader(abs).read(QStringLiteral("content.xml"))));
 }
 
 /// EPUB (ZIP): concatenate .html/.htm/.xhtml bodies, then tag-stripped plain text.
 static QString extractEpubPlainCleansed(const QString &abs)
 {
-    try {
-        QFile file(abs);
-        if (!file.open(QIODevice::ReadOnly)) {
-            qDebug() << "EPUB Error: cannot open" << abs;
-            return QString();
-        }
-        const QByteArray fileData = file.readAll();
-        file.close();
-        if (fileData.isEmpty()) return QString();
-
-        mz_zip_archive zip_archive;
-        memset(&zip_archive, 0, sizeof(zip_archive));
-        if (!mz_zip_reader_init_mem(&zip_archive, fileData.constData(), static_cast<mz_uint>(fileData.size()), 0)) {
-            qDebug() << "EPUB Error: zip init failed" << abs;
-            return QString();
-        }
-
-        QStringList entryPaths;
-        const int num_files = mz_zip_reader_get_num_files(&zip_archive);
-        for (int i = 0; i < num_files; ++i) {
-            mz_zip_archive_file_stat st{};
-            if (!mz_zip_reader_file_stat(&zip_archive, i, &st)) continue;
-            const QString name = QString::fromUtf8(st.m_filename);
-            const QString ln = name.toLower();
-            if (!(ln.endsWith(QStringLiteral(".html")) || ln.endsWith(QStringLiteral(".htm"))
-                  || ln.endsWith(QStringLiteral(".xhtml"))))
-                continue;
+    ZipReader zip(abs);
+    QStringList entryPaths;
+    for (const QString &name : zip.entryNames()) {
+        const QString ln = name.toLower();
+        if (ln.endsWith(QStringLiteral(".html")) || ln.endsWith(QStringLiteral(".htm"))
+            || ln.endsWith(QStringLiteral(".xhtml")))
             entryPaths << name;
-        }
-        std::sort(entryPaths.begin(), entryPaths.end(), [](const QString &a, const QString &b) {
-            return a.localeAwareCompare(b) < 0;
-        });
-
-        QString blob;
-        for (const QString &entryName : entryPaths) {
-            const QByteArray enc = entryName.toUtf8();
-            const int zi = mz_zip_reader_locate_file(&zip_archive, enc.constData(), nullptr, 0);
-            if (zi < 0) continue;
-            size_t file_size = 0;
-            void *pHeap = mz_zip_reader_extract_to_heap(&zip_archive, zi, &file_size, 0);
-            if (!pHeap || file_size == 0) {
-                if (pHeap) mz_free(pHeap);
-                continue;
-            }
-            blob += QString::fromUtf8(static_cast<const char *>(pHeap), static_cast<int>(file_size));
-            blob += QLatin1Char('\n');
-            mz_free(pHeap);
-            if (blob.size() > 500000) break;
-        }
-        mz_zip_reader_end(&zip_archive);
-        if (blob.trimmed().isEmpty()) {
-            qDebug() << "EPUB Error: no html/xhtml in archive" << abs;
-            return QString();
-        }
-        return cleanseXmlTagNoise(blob).trimmed();
-    } catch (const std::exception &e) {
-        qDebug() << "EPUB Error: exception" << e.what() << abs;
-        return QString();
-    } catch (...) {
-        qDebug() << "EPUB Error: unknown exception" << abs;
-        return QString();
     }
+    std::sort(entryPaths.begin(), entryPaths.end(), [](const QString &a, const QString &b) {
+        return a.localeAwareCompare(b) < 0;
+    });
+
+    QString blob;
+    for (const QString &entryName : std::as_const(entryPaths)) {
+        blob += QString::fromUtf8(zip.read(entryName));
+        blob += QLatin1Char('\n');
+        if (blob.size() > 500000) break;
+    }
+    return cleanseXmlTagNoise(blob);
 }
 
-std::string DocumentParser::extractText(const std::string& filePath)
+/// Text of the named elements (local names, e.g. w:t / a:t / t), one per line.
+static QString collectElementText(const QByteArray &xmlBytes, const QSet<QString> &elements, qsizetype maxChars)
 {
-    return extractTextQString(QString::fromStdString(filePath)).toStdString();
+    QXmlStreamReader xml(xmlBytes);
+    QString text;
+    while (!xml.atEnd() && !xml.hasError() && text.size() < maxChars) {
+        if (xml.readNext() == QXmlStreamReader::StartElement && elements.contains(xml.name().toString()))
+            text += xml.readElementText(QXmlStreamReader::IncludeChildElements) + QLatin1Char('\n');
+    }
+    return text;
+}
+
+static QString extractPptxText(const QString &abs)
+{
+    constexpr qsizetype kMaxChars = 8000;
+    ZipReader zip(abs);
+    QString text;
+    for (const QString &name : zip.entryNames()) {
+        const bool isSlidePart = (name.contains(QStringLiteral("/slides/"), Qt::CaseInsensitive)
+                                  || name.contains(QStringLiteral("/notesSlides/"), Qt::CaseInsensitive))
+                                 && name.endsWith(QStringLiteral(".xml"), Qt::CaseInsensitive)
+                                 && !name.contains(QStringLiteral("/_rels/"), Qt::CaseInsensitive);
+        if (isSlidePart)
+            text += collectElementText(zip.read(name), {QStringLiteral("t")}, kMaxChars);
+        if (text.size() >= kMaxChars) break;
+    }
+    return text.simplified();
 }
 
 QString DocumentParser::extractTextQString(const QString& filePath)
@@ -147,121 +185,15 @@ QString DocumentParser::extractTextQString(const QString& filePath)
 
     if (suffix == QStringLiteral("docx") || suffix == QStringLiteral("docm") || suffix == QStringLiteral("dotx")
         || suffix == QStringLiteral("dotm")) {
-        const QByteArray utf8 = abs.toUtf8();
-        const QString s = QString::fromStdString(
-            parsDocx(std::string(utf8.constData(), static_cast<size_t>(utf8.size()))));
-        return sanitizeTextForAi(cleanseXmlTagNoise(s));
+        return sanitizeTextForAi(parseDocx(abs));
     }
     if (suffix == QStringLiteral("xlsx") || suffix == QStringLiteral("xlsm") || suffix == QStringLiteral("xltx")
         || suffix == QStringLiteral("xltm")) {
-        const QByteArray utf8 = abs.toUtf8();
-        const QString s = QString::fromStdString(
-            parseXlsx(std::string(utf8.constData(), static_cast<size_t>(utf8.size()))));
-        if (s.startsWith(QLatin1Char('(')) && s.contains(QStringLiteral("XLSX"))) return s;
-        return cleanseXmlTagNoise(s).trimmed();
+        return parseXlsx(abs).simplified();
     }
     if (suffix == QStringLiteral("pptx") || suffix == QStringLiteral("pptm") || suffix == QStringLiteral("potx")
         || suffix == QStringLiteral("potm")) {
-        try {
-            QFile file(abs);
-            if (!file.open(QIODevice::ReadOnly)) {
-                qDebug() << "PPTX Error: cannot open file" << abs;
-                return QString();
-            }
-            const QByteArray fileData = file.readAll();
-            file.close();
-            if (fileData.isEmpty()) {
-                qDebug() << "PPTX Error: empty file" << abs;
-                return QString();
-            }
-
-            mz_zip_archive zip_archive;
-            memset(&zip_archive, 0, sizeof(zip_archive));
-            if (!mz_zip_reader_init_mem(&zip_archive, fileData.constData(), static_cast<mz_uint>(fileData.size()), 0)) {
-                qDebug() << "PPTX Error: mz_zip_reader_init_mem failed" << abs << "size" << fileData.size();
-                return QString();
-            }
-
-            QString text;
-            static const QRegularExpression atRe(
-                QStringLiteral("<[a-zA-Z0-9]+:t[^>]*>(.*?)</[a-zA-Z0-9]+:t>"),
-                QRegularExpression::CaseInsensitiveOption | QRegularExpression::DotMatchesEverythingOption);
-            static const QRegularExpression legacyAtRe(
-                QStringLiteral("<a:t[^>]*>([\\s\\S]*?)</a:t>"),
-                QRegularExpression::CaseInsensitiveOption);
-
-            auto appendMatches = [&](const QString &xmlContent) {
-                const QRegularExpression *patterns[] = {&atRe, &legacyAtRe};
-                for (const QRegularExpression *re : patterns) {
-                    auto git = re->globalMatch(xmlContent);
-                    while (git.hasNext()) {
-                        const auto m = git.next();
-                        if (!m.hasMatch()) continue;
-                        const QString chunk = m.captured(1).trimmed();
-                        if (!chunk.isEmpty()) {
-                            text += chunk;
-                            text += QLatin1Char(' ');
-                        }
-                        if (text.size() > 8000) return;
-                    }
-                }
-            };
-
-            bool anyXml = false;
-            QString strippedSlides;
-            const int num_files = mz_zip_reader_get_num_files(&zip_archive);
-            for (int i = 0; i < num_files; ++i) {
-                mz_zip_archive_file_stat st{};
-                if (!mz_zip_reader_file_stat(&zip_archive, i, &st)) continue;
-                const QString name = QString::fromUtf8(st.m_filename);
-                const bool inSlides = name.contains(QStringLiteral("/slides/"), Qt::CaseInsensitive)
-                                      && name.endsWith(QStringLiteral(".xml"), Qt::CaseInsensitive)
-                                      && !name.contains(QStringLiteral("/_rels/"), Qt::CaseInsensitive);
-                const bool inNotes = name.contains(QStringLiteral("/notesSlides/"), Qt::CaseInsensitive)
-                                     && name.endsWith(QStringLiteral(".xml"), Qt::CaseInsensitive)
-                                     && !name.contains(QStringLiteral("/_rels/"), Qt::CaseInsensitive);
-                if (!inSlides && !inNotes) continue;
-
-                anyXml = true;
-                size_t file_size = 0;
-                void *pHeap = mz_zip_reader_extract_to_heap(&zip_archive, i, &file_size, 0);
-                if (!pHeap || file_size == 0) {
-                    if (pHeap) mz_free(pHeap);
-                    continue;
-                }
-                const QString xmlContent =
-                    QString::fromUtf8(static_cast<const char *>(pHeap), static_cast<int>(file_size));
-                mz_free(pHeap);
-
-                appendMatches(xmlContent);
-                {
-                    const QString slidePlain = cleanseXmlTagNoise(xmlContent);
-                    if (!slidePlain.isEmpty()) {
-                        strippedSlides += slidePlain;
-                        strippedSlides += QLatin1Char(' ');
-                    }
-                    if (strippedSlides.size() > 12000)
-                        strippedSlides = strippedSlides.left(12000);
-                }
-                if (text.size() > 8000) break;
-            }
-
-            mz_zip_reader_end(&zip_archive);
-
-            if (!anyXml) {
-                qDebug() << "PPTX Error: no slide/notesSlide xml found in archive" << abs;
-            } else if (text.trimmed().isEmpty()) {
-                qDebug() << "PPTX Error: regex found no text in matched slides" << abs;
-            }
-            const QString primary = text.trimmed().isEmpty() ? strippedSlides.trimmed() : text;
-            return cleanseXmlTagNoise(primary).trimmed();
-        } catch (const std::exception &e) {
-            qDebug() << "PPTX Error: exception" << e.what() << filePath;
-            return QString();
-        } catch (...) {
-            qDebug() << "PPTX Error: unknown exception" << filePath;
-            return QString();
-        }
+        return extractPptxText(abs);
     }
     if (suffix == QStringLiteral("odt") || suffix == QStringLiteral("ods") || suffix == QStringLiteral("odp")) {
         return extractOdfViaCleansedContentXml(abs);
@@ -275,154 +207,32 @@ QString DocumentParser::extractTextQString(const QString& filePath)
     return QString();
 }
 
-
-
-// Helper to unzip specific file from archive to string
-static std::string extractZipEntryQ(const QString& zipPath, const std::string& entryName) {
-    QFile file(zipPath);
-    if (!file.open(QIODevice::ReadOnly)) {
-        return "DEBUG: Failed to open file via Qt (Unicode check): " + zipPath.toStdString();
-    }
-    QByteArray fileData = file.readAll();
-    file.close();
-
-    if (fileData.isEmpty()) {
-        return "DEBUG: File is empty: " + zipPath.toStdString();
-    }
-
-    mz_zip_archive zip_archive;
-    memset(&zip_archive, 0, sizeof(zip_archive));
-
-    if (!mz_zip_reader_init_mem(&zip_archive, fileData.constData(), static_cast<mz_uint>(fileData.size()), 0)) {
-        return "DEBUG: Failed to parse zip structure from memory: " + zipPath.toStdString();
-    }
-
-    int file_index = mz_zip_reader_locate_file(&zip_archive, entryName.c_str(), NULL, 0);
-    if (file_index < 0) {
-        std::string msg = "DEBUG: Entry '" + entryName + "' not found. Files:\n";
-        int num_files = mz_zip_reader_get_num_files(&zip_archive);
-        for (int i = 0; i < num_files; i++) {
-           mz_zip_archive_file_stat file_stat;
-           if (mz_zip_reader_file_stat(&zip_archive, i, &file_stat)) {
-               msg += " - " + std::string(file_stat.m_filename) + "\n";
-           }
-        }
-        mz_zip_reader_end(&zip_archive);
-        return msg;
-    }
-
-    size_t file_size;
-    void* p = mz_zip_reader_extract_file_to_heap(&zip_archive, entryName.c_str(), &file_size, 0);
-    if (!p) {
-        mz_zip_reader_end(&zip_archive);
-        return "DEBUG: Failed to extract entry to heap.";
-    }
-
-    std::string content((char*)p, file_size);
-    mz_free(p);
-    mz_zip_reader_end(&zip_archive);
-    return content;
-}
-
-static std::string extractZipEntry(const std::string& zipPath, const std::string& entryName) {
-    return extractZipEntryQ(QString::fromStdString(zipPath), entryName);
-}
-
-std::string DocumentParser::parsDocx(const std::string& filePath)
+QString DocumentParser::parseDocx(const QString &filePath)
 {
-    std::string xmlContent = extractZipEntry(filePath, "word/document.xml");
-    if (xmlContent.rfind("DEBUG:", 0) == 0) return xmlContent; // Pass error
-    if (xmlContent.empty()) return "DEBUG: Empty document.xml extracted";
-
+    QXmlStreamReader xml(ZipReader(filePath).read(QStringLiteral("word/document.xml")));
     QString text;
-    QXmlStreamReader xml(QString::fromStdString(xmlContent));
-
     while (!xml.atEnd() && !xml.hasError()) {
-        QXmlStreamReader::TokenType token = xml.readNext();
-        if (token == QXmlStreamReader::StartElement) {
-            if (xml.name().toString() == "t") { // Text node in DOCX
-                 text += xml.readElementText() + " ";
-            }
-            if (xml.name().toString() == "p") { // Paragraph
-                text += "\n";
-            }
-        }
+        if (xml.readNext() != QXmlStreamReader::StartElement) continue;
+        if (xml.name() == QLatin1String("t"))
+            text += xml.readElementText(QXmlStreamReader::IncludeChildElements) + QLatin1Char(' ');
+        else if (xml.name() == QLatin1String("p"))
+            text += QLatin1Char('\n');
     }
-    return text.trimmed().toStdString();
+    return text.trimmed();
 }
 
-std::string DocumentParser::parseXlsx(const std::string& filePath)
+QString DocumentParser::parseXlsx(const QString &filePath)
 {
-    std::string sharedStringsXml = extractZipEntry(filePath, "xl/sharedStrings.xml");
-    if (sharedStringsXml.rfind("DEBUG:", 0) == 0) {
-        // Shared strings might just be missing, not an error.
-        // But if it says "Failed to open zip", that is an error.
-        if (sharedStringsXml.find("Failed to open zip") != std::string::npos) return sharedStringsXml;
-        // else fallback to reading sheet1 directly if sharedStrings missing
-        sharedStringsXml = ""; 
-    }
-    
-    std::vector<QString> stringTable; // Index -> String
-
-    if (!sharedStringsXml.empty()) {
-        QXmlStreamReader xml(QString::fromStdString(sharedStringsXml));
-        while (!xml.atEnd()) {
-            if (xml.readNextStartElement()) {
-                if (xml.name().toString() == "t") {
-                     stringTable.push_back(xml.readElementText());
-                }
-            }
-        }
-    }
-
-    // Read Sheet 1 (simplify to just sheet1 for now)
-    std::string sheetXml = extractZipEntry(filePath, "xl/worksheets/sheet1.xml");
-    if (sheetXml.rfind("DEBUG:", 0) == 0) return sheetXml; // Return failure if zip read failed
-    if (sheetXml.empty()) return ""; 
-
-    QString result;
-    QXmlStreamReader xml(QString::fromStdString(sheetXml));
-    while (!xml.atEnd()) {
-         if (xml.readNextStartElement()) {
-             if (xml.name().toString() == "c") { // Cell
-                 QString type = xml.attributes().value("t").toString(); // 's' for shared string
-                 
-                 // Find value 'v' inside 'c'
-                 // But 'c' might just contain 'v' node
-                 // We need to read until end of 'c' or find 'v'
-                 // Simplified:
-             }
-             if (xml.name().toString() == "v") { // Value
-                 QString val = xml.readElementText();
-                 // If previous cell type was 's', lookup in table
-                 // Complex to track state here. 
-                 // For simple search/AI, dumping sharedStrings is often enough!
-             }
-         }
-    }
-    
-    // Combining shared strings is usually enough to capture the "text content" for AI analysis
-    QString fullText;
-    for(const auto& s : stringTable) {
-        fullText += s + "\n";
-    }
-    
-    // Fallback: if no shared strings, maybe inline strings?
-    if (fullText.isEmpty()) {
-        return "(XLSX Read: No shared strings found, raw numeric data skipped)";
-    }
-    
-    return fullText.toStdString();
-}
-
-std::string DocumentParser::parsePdf(const std::string& filePath)
-{
-    QFileInfo fileInfo(QString::fromStdString(filePath));
-    QString metadata = QString("檔名: %1, 建立於: %2, 大小: %3 bytes")
-        .arg(fileInfo.fileName())
-        .arg(fileInfo.birthTime().toString("yyyy-MM-dd"))
-        .arg(fileInfo.size());
-    return metadata.toStdString();
+    // Labels live in one shared table for the whole workbook, which is usually enough to
+    // tell what it is about. Workbooks without labels fall back to the first sheet's cells.
+    constexpr qsizetype kMaxChars = 20000;
+    ZipReader zip(filePath);
+    const QString labels = collectElementText(zip.read(QStringLiteral("xl/sharedStrings.xml")),
+                                              {QStringLiteral("t")}, kMaxChars);
+    if (!labels.trimmed().isEmpty())
+        return labels;
+    return collectElementText(zip.read(QStringLiteral("xl/worksheets/sheet1.xml")),
+                              {QStringLiteral("t"), QStringLiteral("v")}, kMaxChars);
 }
 
 #if defined(HAVE_QT_PDF)
@@ -601,16 +411,35 @@ QString DocumentParser::extractMetadataContext(const QString &filePath)
     return ctx.trimmed();
 }
 
-/// First 8 KB of a file decoded as UTF-8, or empty if it looks binary (NUL bytes).
-static QString readPlainTextHead(const QString &absPath)
+QString DocumentParser::readPlainTextHead(const QString &filePath, qint64 maxBytes)
 {
-    QFile f(absPath);
+    QFile f(filePath);
     if (!f.open(QIODevice::ReadOnly))
         return QString();
-    const QByteArray head = f.read(8000);
-    if (head.isEmpty() || head.contains('\0'))
-        return QString();
-    return QString::fromUtf8(head);
+    const QByteArray head = f.read(maxBytes);
+
+    if (const auto bom = QStringConverter::encodingForData(head)) {
+        QStringDecoder decoder(*bom);
+        return decoder.decode(head);
+    }
+    if (head.contains('\0'))
+        return QString(); // binary
+
+    QStringDecoder utf8(QStringDecoder::Utf8);
+    const QString text = utf8.decode(head);
+    if (!utf8.hasError())
+        return text;
+
+    // Older Traditional Chinese files; "Big5" is only available where Qt was built with ICU.
+    QStringDecoder big5("Big5");
+    if (big5.isValid()) {
+        const QString decoded = big5.decode(head);
+        if (!big5.hasError())
+            return decoded;
+    }
+    QStringDecoder system(QStringDecoder::System);
+    const QString decoded = system.decode(head);
+    return system.hasError() ? text : decoded;
 }
 
 QString DocumentParser::extractTextForAi(const QString &filePath, bool *pdfMetadataOnly)
@@ -637,7 +466,7 @@ QString DocumentParser::extractTextForAi(const QString &filePath, bool *pdfMetad
     } else {
         text = sanitizeTextForAi(extractTextQString(abs));
         if (text.trimmed().isEmpty())
-            text = sanitizeTextForAi(readPlainTextHead(abs));
+            text = sanitizeTextForAi(readPlainTextHead(abs, 8000));
         static const QSet<QString> metadataFallbackSuffixes = {
             QStringLiteral("docx"), QStringLiteral("docm"), QStringLiteral("dotx"), QStringLiteral("dotm"),
             QStringLiteral("xlsx"), QStringLiteral("xlsm"), QStringLiteral("xltx"), QStringLiteral("xltm"),

@@ -34,6 +34,7 @@ std::string jsonFromUnblockedRawOutput(QString cleanOutput);
 
 /// Main entry: take raw LLM output, return guaranteed-valid suggest-tags JSON
 /// ({"summary": ..., "tags": [...]}) with rejected tags filtered out.
+/// "Error: ..." from the engine is passed through unchanged.
 std::string ensureSuggestTagsJson(const std::string &raw, const std::string &rejectedTagsCsv);
 
 } // namespace SfAiJson

@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
-Version=1.5
+Version=1.0
 Name=SmartFileOrganizer
-Comment=The SmartFileOrganizer
-Categories=Game;
+Comment=Organize files with a local AI model
+Categories=Utility;FileTools;
 Icon=icon
 Exec=SmartFileOrganizer

@@ -258,8 +258,7 @@ QString LanguageManager::getText(const QString &key) const {
     if (key == QStringLiteral("模型已自動載入 (Model auto-loaded)")) return en ? QStringLiteral("Model auto-loaded") : QStringLiteral("模型已自動載入 (Model auto-loaded)");
     if (key == QStringLiteral("模型自動載入失敗 (Auto-load failed)")) return en ? QStringLiteral("Model auto-load failed") : QStringLiteral("模型自動載入失敗 (Auto-load failed)");
     if (key == QStringLiteral("❌ 找不到模型: %1（請確認 assets/models/chat_model.gguf）")) {
-        return en ? QStringLiteral("❌ Model not found: %1 (check assets/models/chat_model.gguf)")
-                  : QStringLiteral("❌ 找不到模型: %1（請確認 assets/models/chat_model.gguf）");
+        return en ? QStringLiteral("❌ Model not found: %1") : QStringLiteral("❌ 找不到模型: %1");
     }
 
     if (key == QStringLiteral("載入更多")) return en ? QStringLiteral("Load more") : QStringLiteral("載入更多");
@@ -690,17 +689,35 @@ QString LanguageManager::getText(const QString &key) const {
     if (key == QStringLiteral("📦 雜項"))
         return en ? QStringLiteral("📦 Miscellaneous") : key;
 
-    if (key == QStringLiteral("redundancy_delete_none")) {
-        return en ? QStringLiteral("No files were deleted. Check permissions or that paths still exist.")
-                  : QStringLiteral("沒有檔案被刪除。請確認路徑仍存在且具備寫入／刪除權限。");
-    }
     if (key == QStringLiteral("redundancy_delete_select_first")) {
         return en ? QStringLiteral("Please check one or more file paths to delete, then try again.")
                   : QStringLiteral("請先勾選要刪除的檔案路徑，再按刪除。");
     }
     if (key == QStringLiteral("redundancy_delete_success")) {
-        return en ? QStringLiteral("Redundant files cleaned up successfully!\nDeleted:\n%1")
-                  : QStringLiteral("成功清理冗餘檔案！\n已刪除以下檔案：\n%1");
+        return en ? QStringLiteral("Moved to the trash:\n%1")
+                  : QStringLiteral("已移到資源回收桶（垃圾桶）：\n%1");
+    }
+    if (key == QStringLiteral("redundancy_delete_confirm")) {
+        return en ? QStringLiteral("Move %1 file(s) to the trash?\n\n%2")
+                  : QStringLiteral("要把 %1 個檔案移到資源回收桶（垃圾桶）嗎？\n\n%2");
+    }
+    if (key == QStringLiteral("redundancy_delete_refused")) {
+        return en ? QStringLiteral("%1 file(s) were kept: no other identical copy would remain, or the file has "
+                                   "changed since the scan.\n\n%2")
+                  : QStringLiteral("已保留 %1 個檔案：刪除後不會再有相同內容的副本，或檔案在掃描後有變動。\n\n%2");
+    }
+    if (key == QStringLiteral("trash_failed")) {
+        return en ? QStringLiteral("Could not be moved to the trash and were not deleted:\n%1")
+                  : QStringLiteral("以下檔案無法移到資源回收桶（垃圾桶），因此沒有刪除：\n%1");
+    }
+    if (key == QStringLiteral("files_not_moved")) {
+        return en ? QStringLiteral("%1 file(s) were left in place because the target already has a file with that "
+                                   "name, or the file is in use:\n\n%2")
+                  : QStringLiteral("有 %1 個檔案留在原處，因為目的地已有同名檔案，或檔案正在使用中：\n\n%2");
+    }
+    if (key == QStringLiteral("analysis_engine_error")) {
+        return en ? QStringLiteral("Analysis failed; the file was left unanalyzed")
+                  : QStringLiteral("分析失敗，此檔案維持未分析狀態");
     }
     if (key == QStringLiteral("dialog_close")) return en ? QStringLiteral("Close") : QStringLiteral("關閉");
 

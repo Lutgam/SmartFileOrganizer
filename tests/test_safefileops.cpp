@@ -1,0 +1,120 @@
+#include <QtTest/QtTest>
+#include <QTemporaryDir>
+
+#include "core/SafeFileOps.h"
+
+class TestSafeFileOps : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void init() { m_dir = std::make_unique<QTemporaryDir>(); }
+
+    void moveFile_createsFolderAndKeepsContent();
+    void moveFile_neverOverwrites();
+    void duplicates_oneCopyAlwaysRemains();
+    void duplicates_staleHashIsRefused();
+    void duplicates_symlinkIsNotACopy();
+    void journal_survivesTornLastLine();
+    void journal_readsVersion1();
+
+private:
+    QString write(const QString &name, const QByteArray &bytes) const
+    {
+        const QString path = m_dir->filePath(name);
+        QFile f(path);
+        if (!f.open(QIODevice::WriteOnly) || f.write(bytes) != bytes.size())
+            qFatal("cannot write test file");
+        return path;
+    }
+    static QByteArray read(const QString &path)
+    {
+        QFile f(path);
+        return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+    }
+
+    std::unique_ptr<QTemporaryDir> m_dir;
+};
+
+void TestSafeFileOps::moveFile_createsFolderAndKeepsContent()
+{
+    const QString from = write(QStringLiteral("報告.txt"), "content");
+    const QString to = m_dir->filePath(QStringLiteral("🎓 大學學業與通識/報告.txt"));
+    QVERIFY(SafeFileOps::moveFile(from, to));
+    QVERIFY(!QFile::exists(from));
+    QCOMPARE(read(to), QByteArray("content"));
+}
+
+void TestSafeFileOps::moveFile_neverOverwrites()
+{
+    const QString from = write(QStringLiteral("a.txt"), "new");
+    const QString to = write(QStringLiteral("b.txt"), "old");
+    QVERIFY(!SafeFileOps::moveFile(from, to));
+    QCOMPARE(read(from), QByteArray("new"));
+    QCOMPARE(read(to), QByteArray("old"));
+}
+
+void TestSafeFileOps::duplicates_oneCopyAlwaysRemains()
+{
+    const QString a = write(QStringLiteral("a.txt"), "same");
+    const QString b = write(QStringLiteral("b.txt"), "same");
+    const QMap<QString, QSet<QString>> groups{{SafeFileOps::fileSha256(a), {a, b}}};
+
+    QCOMPARE(SafeFileOps::checkDuplicateSelection({a}, groups).removable, QStringList{a});
+
+    const auto all = SafeFileOps::checkDuplicateSelection({a, b}, groups);
+    QVERIFY(all.removable.isEmpty());
+    QCOMPARE(all.refused.size(), 2);
+}
+
+void TestSafeFileOps::duplicates_staleHashIsRefused()
+{
+    const QString a = write(QStringLiteral("a.txt"), "same");
+    const QString b = write(QStringLiteral("b.txt"), "same");
+    const QMap<QString, QSet<QString>> groups{{SafeFileOps::fileSha256(a), {a, b}}};
+    write(QStringLiteral("b.txt"), "edited since the scan");
+
+    QCOMPARE(SafeFileOps::checkDuplicateSelection({a}, groups).refused, QStringList{a});
+    QCOMPARE(SafeFileOps::checkDuplicateSelection({b}, groups).refused, QStringList{b});
+}
+
+void TestSafeFileOps::duplicates_symlinkIsNotACopy()
+{
+#ifdef Q_OS_WIN
+    QSKIP("QFile::link() creates shortcuts on Windows");
+#else
+    const QString a = write(QStringLiteral("a.txt"), "same");
+    const QString link = m_dir->filePath(QStringLiteral("link.txt"));
+    QVERIFY(QFile::link(a, link));
+    const QMap<QString, QSet<QString>> groups{{SafeFileOps::fileSha256(a), {a, link}}};
+    QCOMPARE(SafeFileOps::checkDuplicateSelection({a}, groups).refused, QStringList{a});
+#endif
+}
+
+void TestSafeFileOps::journal_survivesTornLastLine()
+{
+    const QString journal = m_dir->filePath(QStringLiteral(".smartfile/archive_journal.json"));
+    const SafeFileOps::Move first(QStringLiteral("/a/甲.txt"), QStringLiteral("/b/甲.txt"));
+    const SafeFileOps::Move second(QStringLiteral("/a/2"), QStringLiteral("/b/2"));
+    QVERIFY(SafeFileOps::appendToJournal(journal, first));
+    QVERIFY(SafeFileOps::appendToJournal(journal, second));
+    QFile f(journal);
+    QVERIFY(f.open(QIODevice::Append));
+    f.write("{\"from\":\"/a/3\",\"t");
+    f.close();
+
+    const auto moves = SafeFileOps::readJournal(journal);
+    QCOMPARE(moves.size(), 2);
+    QCOMPARE(moves.first(), first);
+    QCOMPARE(moves.last(), second);
+}
+
+void TestSafeFileOps::journal_readsVersion1()
+{
+    const QString journal = write(QStringLiteral("old.json"),
+                                  "{\"moves\":[{\"from\":\"/a\",\"to\":\"/b\"}],\"status\":\"in_progress\"}");
+    QCOMPARE(SafeFileOps::readJournal(journal).size(), 1);
+}
+
+QTEST_GUILESS_MAIN(TestSafeFileOps)
+#include "test_safefileops.moc"
