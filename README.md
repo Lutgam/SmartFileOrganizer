@@ -1,6 +1,6 @@
 # 📂 SmartFile Organizer (智慧檔案管理系統)
 
-![Version](https://img.shields.io/badge/version-1.0.0-blue.svg)
+![Version](https://img.shields.io/badge/version-1.1.0-blue.svg)
 ![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey.svg)
 [![CI](https://github.com/Lutgam/SmartFileOrganizer/actions/workflows/ci.yml/badge.svg)](https://github.com/Lutgam/SmartFileOrganizer/actions/workflows/ci.yml)
 ![C++](https://img.shields.io/badge/C++-20-00599C?logo=c%2B%2B)
@@ -81,7 +81,9 @@ graph TD
 
 ## 🚀 快速啟動
 
-需要 CMake 3.16 以上、支援 C++20 的編譯器，以及 Qt 6（建議含 Qt Pdf 模組，否則無法讀取 PDF 內文）。**macOS 26 以上請用 Qt 6.9.2 以上**：更早的版本會連結已被 Apple 移除的 AGL framework。
+**不想自己編譯？** 到 [Releases](https://github.com/Lutgam/SmartFileOrganizer/releases/latest) 下載 macOS（Apple Silicon）、Windows 或 Linux 版本。程式沒有付費簽章，第一次開啟時系統會跳出警告，開啟方式寫在下載頁。
+
+自行編譯需要 CMake 3.16 以上、支援 C++20 的編譯器，以及 Qt 6（建議含 Qt Pdf 模組，否則無法讀取 PDF 內文）。**macOS 26 以上請用 Qt 6.9.2 以上**：更早的版本會連結已被 Apple 移除的 AGL framework。
 
 ```bash
 git clone https://github.com/Lutgam/SmartFileOrganizer.git

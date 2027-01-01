@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(SmartFileOrganizer LANGUAGES C CXX)
+project(SmartFileOrganizer VERSION 1.1.0 LANGUAGES C CXX)
 
 find_package(Qt6 REQUIRED COMPONENTS Widgets Concurrent Network)
 find_package(Qt6 COMPONENTS Pdf QUIET)
