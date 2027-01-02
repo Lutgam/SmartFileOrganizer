@@ -5,6 +5,7 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QFutureWatcher>
+#include <QImage>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -15,6 +16,7 @@
 #include <QPushButton>
 #include <QSplitter>
 #include <QTextEdit>
+#include <QThreadPool>
 #include <QToolBar>
 #include <QTreeView>
 #include <QTreeWidget>
@@ -59,6 +61,25 @@
 struct SfAnalysisOutcome {
     std::string raw;
     quint64 workspaceEpochAtSubmit = 0;
+    QString filePath;
+    QString contentHash;        ///< SHA-256 taken on the worker; empty if the file cannot be read
+    bool hashOnly = false;      ///< first step: the file was hashed, the model has not run yet
+    bool forceReanalyze = false;
+    bool lowConfidence = false; ///< classified from filename or metadata only
+    bool cancelled = false;
+};
+
+/// File content decoded for the preview panel.
+struct SfPreviewContent {
+    quint64 request = 0;
+    QImage image;
+    QString text;
+};
+
+/// Tagged files that were renamed or moved outside the app.
+struct SfRelinkResult {
+    QList<QPair<QString, QString>> moves; // (old path, new path)
+    quint64 workspaceEpochAtSubmit = 0;
 };
 
 struct SemanticSearchWorkerResult {
@@ -74,6 +95,7 @@ struct SemanticSearchWorkerResult {
     QHash<QString, QVector<float>> newEmbeddings; // key: SHA-1 of the embedded text
     QSet<QString> embeddingKeysInUse;
     bool embeddingModelUnusable = false;
+    bool chatModelUnusable = false;
 };
 
 struct TagClusterWorkerResult {
@@ -202,6 +224,7 @@ signals:
 
 private:
     friend class AiTagDropTreeWidget;
+    friend class AppDriver; // tests/AppDriver.h
     enum class FileListMode { PhysicalFolder, VirtualTag, SemanticResults };
 
     // ===== Layout =====
@@ -406,6 +429,11 @@ private:
     QFutureWatcher<SemanticSearchWorkerResult> *m_semanticSearchWatcher = nullptr;
     QFutureWatcher<bool> *modelLoadWatcher = nullptr;
     QFutureWatcher<void> *initialScanWatcher = nullptr;
+    QFutureWatcher<SfPreviewContent> *m_previewWatcher = nullptr;
+    QFutureWatcher<SfRelinkResult> *m_relinkWatcher = nullptr;
+    /// Hashing and decoding of files. Separate from the global pool, which can be limited to
+    /// one thread and busy with the model for minutes.
+    QThreadPool m_fileIoPool;
 
     bool m_isConsolidatingTags = false;
     std::atomic<bool> cancelFlag{false};
@@ -496,6 +524,12 @@ private:
     void analyzeFileForPath(const QString &absPath,
                             bool forceColdArchiveBypass = false,
                             bool forceReanalyze = false);
+    void analyzeHashedFile(const QString &fp, const QString &contentHash, bool force);
+    void showAnalysisWorkStarted(const QString &fp);
+    bool analysisAborted(quint64 flightEpoch) const; ///< callable from worker threads
+    /// All later calls of processNextInQueue() share one timer, so the queue never advances twice.
+    void scheduleNextInQueue(int delayMs);
+    QTimer *m_nextInQueueTimer = nullptr;
     void clearAnalysisCacheForReanalysis(const QString &absPath);
     bool tryO1AnalysisCacheBypass(const QString &absPath);
     void advanceBatchAfterInstantCacheResult(const QString &absPath);
@@ -535,6 +569,13 @@ private:
     void loadCorrectionLogs();
     void setAllCorrectionLogRowsChecked(bool checked);
     std::vector<TagRejectedLogEntry> selectedCorrectionLogEntries() const;
+    /// Newest preview request; older ones are skipped or dropped.
+    std::atomic<quint64> m_previewRequest{0};
+    QString m_previewPath;       ///< file shown or being loaded
+    bool m_previewLoaded = false;
+    void onPreviewLoaded();
+    void dropPendingPreview();
+    void showPreviewText(const QString &text);
     void showAiSummaryForFile(const QString &filePath, const QString &summary, bool typewriter = true);
     void stopSummaryTypewriter();
     void refreshSearchHighlightOnFileList();
@@ -616,7 +657,12 @@ private:
     bool m_watchDegradedNotified = false;
     void notifyWatchDegradedOnce(int failedCount);
     /// Re-attach tags to files renamed/moved outside the app by matching content hashes.
+    /// Hashes on a worker thread; onRelinkFinished() applies the result.
     void relinkOrphanedTagsByContentHash();
+    void onRelinkFinished();
+    bool m_relinkActive = false; ///< analysis waits for it, to reuse the results of moved files
+    bool m_relinkAgain = false;
+    quint64 m_relinkEpoch = 0;
 
     // Graph is embedded as Tab 3 (no standalone window)
 

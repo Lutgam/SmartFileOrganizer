@@ -3,18 +3,23 @@
 #include "core/SafeFileOps.h"
 
 #include <algorithm>
+#include <atomic>
 
 #include <QCheckBox>
 #include <QDir>
+#include <QEventLoop>
 #include <QFile>
-#include <QGuiApplication>
+#include <QFutureWatcher>
 #include <QHeaderView>
 #include <QLabel>
 #include <QMessageBox>
+#include <QProgressDialog>
 #include <QPushButton>
 #include <QAbstractItemView>
+#include <QThreadPool>
 #include <QTreeWidget>
 #include <QVBoxLayout>
+#include <QtConcurrent>
 
 namespace {
 
@@ -230,6 +235,38 @@ void RedundancyReportDialog::onExecuteDelete()
     accept();
 }
 
+/// Re-hashes the selected groups on a worker thread, behind a modal progress dialog.
+/// False if the user cancelled.
+static bool checkDuplicatesInBackground(QWidget *parent, const QStringList &selected,
+                                        const QMap<QString, QSet<QString>> &pathsByHash,
+                                        SafeFileOps::DuplicateSelection *out)
+{
+    auto &lm = LanguageManager::instance();
+    std::atomic<bool> cancelled{false};
+    QProgressDialog progress(lm.getText(QStringLiteral("checking_duplicates")),
+                             lm.getText(QStringLiteral("model_dl_cancel")), 0, 0, parent);
+    progress.setWindowModality(Qt::WindowModal);
+    QObject::connect(&progress, &QProgressDialog::canceled, [&cancelled]() { cancelled = true; });
+    progress.show();
+
+    QThreadPool pool; // the global one can be busy with a long analysis
+    QEventLoop loop;
+    QFutureWatcher<SafeFileOps::DuplicateSelection> watcher;
+    QObject::connect(&watcher, &QFutureWatcherBase::finished, &loop, &QEventLoop::quit);
+    watcher.setFuture(QtConcurrent::run(&pool, [selected, pathsByHash, &cancelled]() {
+        return SafeFileOps::checkDuplicateSelection(selected, pathsByHash, [&cancelled]() { return cancelled.load(); });
+    }));
+    loop.exec();
+    if (!watcher.isFinished())
+        cancelled = true; // the app is quitting
+    if (cancelled) {
+        watcher.waitForFinished();
+        return false;
+    }
+    *out = watcher.result();
+    return true;
+}
+
 QStringList RedundancyReportDialog::confirmAndMoveToTrash(QWidget *parent, const QStringList &selected,
                                                           const QMap<QString, QSet<QString>> &pathsByHash)
 {
@@ -244,9 +281,9 @@ QStringList RedundancyReportDialog::confirmAndMoveToTrash(QWidget *parent, const
         return lines.join(QLatin1Char('\n'));
     };
 
-    QGuiApplication::setOverrideCursor(Qt::WaitCursor); // re-hashes the selected groups
-    const SafeFileOps::DuplicateSelection check = SafeFileOps::checkDuplicateSelection(selected, pathsByHash);
-    QGuiApplication::restoreOverrideCursor();
+    SafeFileOps::DuplicateSelection check;
+    if (!checkDuplicatesInBackground(parent, selected, pathsByHash, &check))
+        return {};
 
     if (!check.refused.isEmpty())
         QMessageBox::warning(parent, title, lm.getText(QStringLiteral("redundancy_delete_refused"))

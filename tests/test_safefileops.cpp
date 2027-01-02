@@ -1,4 +1,5 @@
 #include <QtTest/QtTest>
+#include <QCryptographicHash>
 #include <QTemporaryDir>
 
 #include "core/SafeFileOps.h"
@@ -17,6 +18,10 @@ private slots:
     void duplicates_symlinkIsNotACopy();
     void duplicates_twoSpellingsAreOneFile();
     void duplicates_ungroupedIdenticalFiles();
+    void sha256_matchesQtAndCanBeCancelled();
+    void duplicates_cancelledCheckRemovesNothing();
+    void movedFiles_foundByContent();
+    void movedFiles_cancelled();
     void journal_survivesTornLastLine();
     void journal_readsVersion1();
 
@@ -111,6 +116,56 @@ void TestSafeFileOps::duplicates_ungroupedIdenticalFiles()
     const auto check = SafeFileOps::checkDuplicateSelection({a, b, other}, {});
     QCOMPARE(check.refused, (QStringList{a, b}));
     QCOMPARE(check.removable, QStringList{other});
+}
+
+void TestSafeFileOps::sha256_matchesQtAndCanBeCancelled()
+{
+    const QByteArray bytes = QByteArray("0123456789").repeated(250000); // several read chunks
+    const QString path = write(QStringLiteral("big.bin"), bytes);
+    const QString expected =
+        QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+    QCOMPARE(SafeFileOps::fileSha256(path), expected);
+    QCOMPARE(SafeFileOps::fileSha256(path, []() { return false; }), expected);
+
+    int polls = 0;
+    QVERIFY(SafeFileOps::fileSha256(path, [&polls]() { return ++polls == 2; }).isEmpty());
+    QCOMPARE(polls, 2);
+
+    const QString empty = write(QStringLiteral("empty.bin"), {});
+    QCOMPARE(SafeFileOps::fileSha256(empty).left(8), QStringLiteral("e3b0c442"));
+    QVERIFY(SafeFileOps::fileSha256(m_dir->filePath(QStringLiteral("missing"))).isEmpty());
+}
+
+void TestSafeFileOps::duplicates_cancelledCheckRemovesNothing()
+{
+    const QString a = write(QStringLiteral("a.txt"), "same");
+    const QString b = write(QStringLiteral("b.txt"), "same");
+    const QMap<QString, QSet<QString>> groups{{SafeFileOps::fileSha256(a), {a, b}}};
+    const auto check = SafeFileOps::checkDuplicateSelection({a}, groups, []() { return true; });
+    QVERIFY(check.removable.isEmpty());
+}
+
+void TestSafeFileOps::movedFiles_foundByContent()
+{
+    QVERIFY(QDir(m_dir->path()).mkpath(QStringLiteral("子資料夾/.hidden")));
+    const QString moved = write(QStringLiteral("子資料夾/新名稱.txt"), "moved");
+    const QString tagged = write(QStringLiteral("tagged.txt"), "tagged");
+    const QString hidden = write(QStringLiteral("子資料夾/.hidden/copy.txt"), "hidden");
+    write(QStringLiteral("other.txt"), "other");
+    const QHash<QString, QString> missing{{SafeFileOps::fileSha256(moved), QStringLiteral("/old/moved.txt")},
+                                          {SafeFileOps::fileSha256(tagged), QStringLiteral("/old/tagged.txt")},
+                                          {SafeFileOps::fileSha256(hidden), QStringLiteral("/old/hidden.txt")}};
+    const auto isKnown = [&tagged](const QString &path) { return path == tagged; };
+    const auto moves = SafeFileOps::findMovedFiles(m_dir->path(), missing, isKnown);
+    QCOMPARE(moves, (QList<SafeFileOps::Move>{{QStringLiteral("/old/moved.txt"), moved}}));
+}
+
+void TestSafeFileOps::movedFiles_cancelled()
+{
+    const QString moved = write(QStringLiteral("a.txt"), "moved");
+    const QHash<QString, QString> missing{{SafeFileOps::fileSha256(moved), QStringLiteral("/old/a.txt")}};
+    const auto none = [](const QString &) { return false; };
+    QVERIFY(SafeFileOps::findMovedFiles(m_dir->path(), missing, none, []() { return true; }).isEmpty());
 }
 
 void TestSafeFileOps::journal_survivesTornLastLine()

@@ -1,8 +1,10 @@
 #include "SafeFileOps.h"
+#include "PathUtils.h"
 
 #include <QCryptographicHash>
 #include <QDebug>
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
@@ -12,13 +14,20 @@
 
 namespace SafeFileOps {
 
-QString fileSha256(const QString &path)
+QString fileSha256(const QString &path, const Cancelled &cancelled)
 {
     QFile f(path);
     if (!QFileInfo(path).isFile() || !f.open(QIODevice::ReadOnly))
         return QString();
     QCryptographicHash hash(QCryptographicHash::Sha256);
-    return hash.addData(&f) ? QString::fromLatin1(hash.result().toHex()) : QString();
+    QByteArray chunk(1024 * 1024, Qt::Uninitialized);
+    qint64 n = 0;
+    while ((n = f.read(chunk.data(), chunk.size())) > 0) {
+        if (cancelled && cancelled())
+            return QString();
+        hash.addData(QByteArrayView(chunk.constData(), n));
+    }
+    return n == 0 ? QString::fromLatin1(hash.result().toHex()) : QString();
 }
 
 /// Same value for every path that names the same file on disk.
@@ -48,7 +57,8 @@ bool moveFile(const QString &from, const QString &to)
 }
 
 DuplicateSelection checkDuplicateSelection(const QStringList &selected,
-                                           const QMap<QString, QSet<QString>> &pathsByHash)
+                                           const QMap<QString, QSet<QString>> &pathsByHash,
+                                           const Cancelled &cancelled)
 {
     // Compare physical files: one file can be listed under two spellings (Reports/ and
     // reports/ on a case-insensitive disk) or through a link.
@@ -63,7 +73,7 @@ DuplicateSelection checkDuplicateSelection(const QStringList &selected,
     QHash<QString, QSet<QString>> filesByHash;   // current hash -> selected physical files
     for (const QString &path : selected) {
         const QString file = fileIdentity(QFileInfo(path));
-        const QString hash = fileSha256(path);
+        const QString hash = fileSha256(path, cancelled);
         selectedFiles.insert(file);
         hashOf.insert(path, hash);
         filesByHash[hash].insert(file);
@@ -75,7 +85,7 @@ DuplicateSelection checkDuplicateSelection(const QStringList &selected,
         for (const QString &path : pathsByHash.value(it.key())) {
             const QFileInfo fi(path);
             remains = remains || (!fi.isSymLink() && !selectedFiles.contains(fileIdentity(fi))
-                                  && fileSha256(path) == it.key());
+                                  && fileSha256(path, cancelled) == it.key());
         }
         copyRemains.insert(it.key(), remains);
     }
@@ -91,6 +101,31 @@ DuplicateSelection checkDuplicateSelection(const QStringList &selected,
         (safe ? out.removable : out.refused) << path;
     }
     return out;
+}
+
+QList<Move> findMovedFiles(const QString &root, QHash<QString, QString> missingByHash,
+                           const std::function<bool(const QString &)> &isKnown, const Cancelled &cancelled)
+{
+    constexpr qint64 kMaxHashBytes = 256LL * 1024 * 1024;
+    constexpr int kMaxCandidatesPerRun = 500;
+    QList<Move> moves;
+    int hashed = 0;
+    QDirIterator it(root, QDir::Files | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+    while (it.hasNext() && !missingByHash.isEmpty() && hashed < kMaxCandidatesPerRun) {
+        if (cancelled && cancelled())
+            return {};
+        const QString path = QDir::cleanPath(it.next());
+        if (PathUtils::isInDotFolder(path, root) || isKnown(path))
+            continue;
+        const QFileInfo fi(path);
+        if (fi.size() <= 0 || fi.size() > kMaxHashBytes)
+            continue;
+        const QString from = missingByHash.take(fileSha256(path, cancelled));
+        ++hashed;
+        if (!from.isEmpty())
+            moves << Move(from, path);
+    }
+    return moves;
 }
 
 bool appendToJournal(const QString &journalPath, const Move &move)

@@ -53,8 +53,11 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel 4
 
-      - name: Run unit tests
-        run: ctest --test-dir build -C Release --output-on-failure
+      # Includes test_e2e, which drives the real window without a model. Unexpected dialogs fail
+      # the test with their text, and a function that hangs is stopped after 45 seconds.
+      - name: Run tests
+        timeout-minutes: 8
+        run: ctest --test-dir build -C Release --output-on-failure --timeout 120
 
       # Qt Test prints nothing to a pipe on Windows, so write the details to files first.
       - name: Show failed tests
@@ -78,3 +81,13 @@ jobs:
           "${{ matrix.exe_dir }}/sfo_eval" --generate "語料"
           "${{ matrix.exe_dir }}/sfo_eval" --run "語料" --model model.gguf --limit 3 2>/dev/null
           grep -q '"raw_json_valid_rate_pct": 100' "語料/eval_results.json"
+
+      # Uses the chat model's own embeddings for the semantic classification as well: that runs the
+      # same code as BGE-M3 without a 440 MB download per system. Started directly, not by CTest,
+      # so that a missing model is an error (exit code 77) and not a skipped test.
+      - name: Analyze, classify, archive and undo in the real window
+        if: github.event_name != 'push'
+        timeout-minutes: 12
+        env:
+          SFO_E2E_MODEL: ${{ github.workspace }}/model.gguf
+        run: '"${{ matrix.exe_dir }}/test_e2e_model"'

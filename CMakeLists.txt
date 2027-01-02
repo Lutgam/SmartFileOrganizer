@@ -113,9 +113,8 @@ target_include_directories(sfo_ai PUBLIC
 
 target_link_libraries(sfo_ai PUBLIC sfo_core llama)
 
-# --- Main application ---
-add_executable(SmartFileOrganizer
-    src/main.cpp
+# --- Windows and dialogs (shared by the app and the end-to-end tests) ---
+add_library(sfo_gui STATIC
     src/gui/MainWindow.cpp
     src/gui/MainWindow.h
     src/gui/SettingsDialog.cpp
@@ -132,10 +131,19 @@ add_executable(SmartFileOrganizer
 
 # sfo_ai PUBLIC-links sfo_core, so sfo_core is provided transitively (avoid
 # listing it twice, which produces a duplicate-library linker warning).
-target_link_libraries(SmartFileOrganizer PRIVATE
+target_link_libraries(sfo_gui PUBLIC
     sfo_ai
     Qt6::Widgets Qt6::Concurrent Qt6::Network
 )
+
+if(APPLE)
+    # IOKit: battery / power-source detection for battery-aware batch pausing.
+    target_link_libraries(sfo_gui PUBLIC "-framework IOKit" "-framework CoreFoundation")
+endif()
+
+# --- Main application ---
+add_executable(SmartFileOrganizer src/main.cpp)
+target_link_libraries(SmartFileOrganizer PRIVATE sfo_gui)
 
 # --- Headless evaluation runner (quantitative accuracy / throughput report) ---
 add_executable(sfo_eval tools/EvalRunner.cpp)
@@ -143,11 +151,6 @@ target_link_libraries(sfo_eval PRIVATE sfo_ai)
 
 if(WIN32)
     set_property(TARGET SmartFileOrganizer PROPERTY WIN32_EXECUTABLE ON)
-endif()
-
-if(APPLE)
-    # IOKit: battery / power-source detection for battery-aware batch pausing.
-    target_link_libraries(SmartFileOrganizer PRIVATE "-framework IOKit" "-framework CoreFoundation")
 endif()
 
 # --- Unit tests ---
@@ -168,4 +171,14 @@ if (Qt6Test_FOUND)
     sfo_add_test(test_autorules)
     sfo_add_test(test_safefileops)
     sfo_add_test(test_drawerclassifier)
+
+    # End-to-end: drive the real main window without a display. test_e2e_model needs
+    # SFO_E2E_MODEL (path of a chat model) and is reported as skipped without it.
+    foreach(name test_e2e test_e2e_model)
+        add_executable(${name} tests/${name}.cpp tests/AppDriver.h)
+        target_link_libraries(${name} PRIVATE sfo_gui Qt6::Test)
+        add_test(NAME ${name} COMMAND ${name})
+    endforeach()
+    set_tests_properties(test_e2e PROPERTIES TIMEOUT 180)
+    set_tests_properties(test_e2e_model PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
 endif()
