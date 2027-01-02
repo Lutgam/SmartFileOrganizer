@@ -1,0 +1,4 @@
+Mail filter rules
+Ignore all messages from the old mailing list. Mark anything with "URGENT" in the subject as high priority.
+Override the default rule for invoices: move them to the Accounting folder.
+Rules run from top to bottom and stop at the first match.

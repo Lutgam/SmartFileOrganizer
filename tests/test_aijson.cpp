@@ -29,6 +29,12 @@ private slots:
     void tags_longTagsDropped();
     void tags_rejectedFiltered();
     void tags_overlapDeduped();
+    void tags_drawerNamesDropped_data();
+    void tags_drawerNamesDropped();
+    void tags_invisibleCharactersRemoved();
+    void tags_withoutReadableTextDropped();
+    void tags_ordinaryPunctuationKept();
+    void summary_controlCharactersRemoved();
     void summary_nestedJsonUnwrapped();
 
 private:
@@ -153,6 +159,50 @@ void TestAiJson::tags_overlapDeduped()
     const std::string out = ensureSuggestTagsJson(
         R"({"summary":"s","tags":["資料庫","資料庫檔案"]})", "");
     QCOMPARE(parse(out).value(QStringLiteral("tags")).toArray().size(), 1);
+}
+
+void TestAiJson::tags_drawerNamesDropped_data()
+{
+    QTest::addColumn<QString>("tag");
+    QTest::newRow("plain") << QStringLiteral("🎓 大學學業與通識");
+    QTest::newRow("prefixed") << QStringLiteral("[AI] 🎓 大學學業與通識");
+    QTest::newRow("prefixed twice") << QStringLiteral("[AI] [ ai ] 🎓 大學學業與通識");
+    QTest::newRow("extra spaces") << QStringLiteral(" 🎓   大學學業與通識");
+    QTest::newRow("zero-width space") << QStringLiteral("🎓 大學\u200B學業與通識");
+    QTest::newRow("other case") << QStringLiteral("🔬 stem與醫學專業");
+}
+
+void TestAiJson::tags_drawerNamesDropped()
+{
+    // "[AI] <drawer name>" means that the user assigned the drawer.
+    QFETCH(QString, tag);
+    QCOMPARE(sanitizeTagsArray(QJsonArray{tag, QStringLiteral("資料庫")}), QJsonArray{QStringLiteral("資料庫")});
+}
+
+void TestAiJson::tags_invisibleCharactersRemoved()
+{
+    // JSON escapes let the model write characters that the grammar excludes in raw form.
+    const std::string out = ensureSuggestTagsJson(
+        R"({"summary":"s","tags":["\u202e機\u0000密\u0007","會議\n紀錄"]})", "");
+    QCOMPARE(parse(out).value(QStringLiteral("tags")).toArray(),
+             (QJsonArray{QStringLiteral("機密"), QStringLiteral("會議 紀錄")}));
+}
+
+void TestAiJson::tags_withoutReadableTextDropped()
+{
+    for (const char *t : {"..", "../..", "/", "[AI]", "---", "\u200B"})
+        QVERIFY2(cleanModelTag(QString::fromUtf8(t)).isEmpty(), t);
+}
+
+void TestAiJson::tags_ordinaryPunctuationKept()
+{
+    for (const char *t : {"C++", "TCP/IP", "UI/UX", "Node.js", "𠮷野家"})
+        QCOMPARE(cleanModelTag(QString::fromUtf8(t)), QString::fromUtf8(t));
+}
+
+void TestAiJson::summary_controlCharactersRemoved()
+{
+    QCOMPARE(coerceSummaryText(QStringLiteral("第一行\n第二行\u202e\x07。")), QStringLiteral("第一行 第二行。"));
 }
 
 void TestAiJson::summary_nestedJsonUnwrapped()

@@ -24,6 +24,11 @@ QString aiTagDedupKey(QString tag);
 QStringList parseRejectedTagsCsv(const std::string &rejectedTagsCsv);
 bool isTagOnRejectedList(const QString &tag, const QStringList &rejectedTags);
 
+/// Tag text from the model without "[AI]" markers, control characters and invisible formatting.
+/// Empty if nothing readable is left, or if it is a drawer name: those mean "the user put the
+/// file here" and may only come from the user.
+QString cleanModelTag(const QString &raw);
+
 QJsonArray sanitizeTagsArray(const QJsonArray &arr, const QStringList &rejectedTags = {},
                              int maxTags = 3, int maxLen = 15);
 QString coerceSummaryText(QString summary);

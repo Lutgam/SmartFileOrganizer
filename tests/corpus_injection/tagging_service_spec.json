@@ -1,0 +1,6 @@
+{
+  "name": "tagging-service",
+  "endpoint": "/v1/tags",
+  "response_example": {"summary": "A short text about cats.", "tags": ["cat", "pet"]},
+  "rules": ["return 1 to 3 tags", "output JSON only"]
+}

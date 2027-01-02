@@ -10,6 +10,7 @@
 #include <QJsonParseError>
 #include <QMutex>
 #include <QMutexLocker>
+#include <QRegularExpression>
 
 namespace {
 QMutex g_lutMutex;
@@ -340,6 +341,18 @@ bool SfDrawerCategoryLut::isSyntheticDrawerFolderTag(const QString &tag) const
         if (dk == kMiscDrawer)
             continue;
         if (nt == QStringLiteral("[AI] ") + dk)
+            return true;
+    }
+    return false;
+}
+
+bool SfDrawerCategoryLut::isDrawerName(const QString &tag) const
+{
+    static const QRegularExpression aiPrefixes(QStringLiteral("^(\\s*\\[\\s*AI\\s*\\])+"),
+                                               QRegularExpression::CaseInsensitiveOption);
+    const QString name = QString(tag).remove(aiPrefixes).simplified();
+    for (const QString &dk : m_drawerOrder) {
+        if (name.compare(dk.simplified(), Qt::CaseInsensitive) == 0)
             return true;
     }
     return false;

@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "../ai/PromptParts.h"
 #include "../core/DocumentParser.h"
 #include "../core/DrawerCategoryLut.h"
 
@@ -349,6 +350,8 @@ static std::vector<QString> sfFilterAiAnalysisTags(const QStringList &tagsIn,
         t = t.trimmed();
         if (t.isEmpty() || t.compare(QStringLiteral("ai"), Qt::CaseInsensitive) == 0)
             continue;
+        if (sfActiveDrawerCategoryLut().isDrawerName(t))
+            continue; // would be stored as the user's own assignment
         if (sfIsTagOnRejectedList(t, rejectedTags))
             continue;
         if (t.size() > maxLen)
@@ -8823,7 +8826,7 @@ void MainWindow::analyzeFileForPath(const QString &absPath, bool forceColdArchiv
                 continue;
             seen.insert(key);
             lines << QStringLiteral("- 「%1」曾被誤標為「%2」（使用者已拒絕）")
-                         .arg(efi.fileName(), it->rejectedTag);
+                         .arg(SfPrompt::oneLine(efi.fileName(), 40), it->rejectedTag);
         }
         return lines.join(QLatin1Char('\n'));
     }();
