@@ -156,7 +156,8 @@ public:
     {
         m_window->persistAnalysisResultForFile(
             file, {{QStringLiteral("summary"), QStringLiteral("測試摘要：") + QFileInfo(file).fileName()},
-                   {QStringLiteral("tags"), QJsonArray::fromStringList(tags)}});
+                   {QStringLiteral("tags"), QJsonArray::fromStringList(tags)}},
+            SafeFileOps::fileSha256(file)); // the analysis worker hashes the file as well
         QApplication::processEvents();
     }
     /// As the scan before an analysis does for file types it recognises by name.
