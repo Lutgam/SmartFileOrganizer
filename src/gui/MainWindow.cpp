@@ -76,6 +76,7 @@
 #include <exception>
 #include <functional>
 #include <map>
+#include <utility>
 
 #include "GraphWidget.h"
 #include "LanguageManager.h"
@@ -1389,6 +1390,12 @@ void MainWindow::enqueuePriorityAnalyzeForFileIfNeeded(const QString &absPath)
     }
 
     if (!m_llamaEngine || !m_llamaEngine->isModelLoaded()) return;
+
+    if (m_relinkActive) { // onRelinkFinished() comes back here
+        m_pendingPrioritySingleFile = p;
+        refreshCurrentAnalysisTargetUi();
+        return;
+    }
 
     QTimer::singleShot(0, this, [this, p]() { analyzeFileForPath(p); });
 }
@@ -3103,6 +3110,15 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     initialScanWatcher = new QFutureWatcher<void>(this);
     connect(initialScanWatcher, &QFutureWatcher<void>::finished, this, &MainWindow::onBackgroundScanFinished);
 
+    m_fileIoPool.setMaxThreadCount(4);
+    m_previewWatcher = new QFutureWatcher<SfPreviewContent>(this);
+    connect(m_previewWatcher, &QFutureWatcher<SfPreviewContent>::finished, this, &MainWindow::onPreviewLoaded);
+    m_relinkWatcher = new QFutureWatcher<SfRelinkResult>(this);
+    connect(m_relinkWatcher, &QFutureWatcher<SfRelinkResult>::finished, this, &MainWindow::onRelinkFinished);
+    m_nextInQueueTimer = new QTimer(this);
+    m_nextInQueueTimer->setSingleShot(true);
+    connect(m_nextInQueueTimer, &QTimer::timeout, this, &MainWindow::processNextInQueue);
+
     m_llamaEngine = new LlamaEngine(this);
     m_llamaEngine->setCancelFlag(&cancelFlag);
 
@@ -3207,74 +3223,81 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
 
 void MainWindow::relinkOrphanedTagsByContentHash()
 {
+    const quint64 epoch = static_cast<quint64>(m_workspaceEpoch.load(std::memory_order_acquire));
+    if (m_relinkActive && m_relinkEpoch == epoch) {
+        m_relinkAgain = true; // the folder changed while it was being searched
+        return;
+    }
+    m_relinkActive = false;
+    m_relinkAgain = false;
     if (rootPath.trimmed().isEmpty())
         return;
-    const QString rootClean = QDir::cleanPath(rootPath);
 
-    // Orphans: tagged paths that vanished from disk but have a persisted content hash.
-    QHash<QString, QString> orphanHashToPath;
-    {
+    m_relinkActive = true;
+    m_relinkEpoch = epoch;
+    const QString rootClean = QDir::cleanPath(rootPath);
+    m_relinkWatcher->setFuture(QtConcurrent::run(&m_fileIoPool, [this, epoch, rootClean]() {
+        const auto stale = [this, epoch]() {
+            return static_cast<quint64>(m_workspaceEpoch.load(std::memory_order_acquire)) != epoch;
+        };
+        SfRelinkResult out;
+        out.workspaceEpochAtSubmit = epoch;
+
+        // Orphans: tagged paths that vanished from disk but have a persisted content hash.
+        QHash<QString, QString> orphanHashToPath;
         std::vector<QString> tagged;
         {
             QMutexLocker locker(&tagMutex);
             tagged = tagManager.taggedFilePaths();
         }
         for (const QString &p : tagged) {
+            if (stale())
+                return out;
             const QString clean = QDir::cleanPath(p);
-            if (!sfAbsolutePathUnderWorkspaceRoot(clean, rootClean))
+            if (!sfAbsolutePathUnderWorkspaceRoot(clean, rootClean) || QFile::exists(clean))
                 continue;
-            if (QFile::exists(clean))
-                continue;
-            QString hx;
-            {
-                QMutexLocker locker(&tagMutex);
-                hx = tagManager.fileContentHash(clean);
-            }
+            QMutexLocker locker(&tagMutex);
+            const QString hx = tagManager.fileContentHash(clean);
             if (!hx.isEmpty())
                 orphanHashToPath.insert(hx, clean);
         }
-    }
-    if (orphanHashToPath.isEmpty())
+        if (orphanHashToPath.isEmpty())
+            return out;
+
+        // Newcomers: untagged on-disk files; hash until every orphan is matched.
+        const auto hasTags = [this](const QString &path) {
+            QMutexLocker locker(&tagMutex);
+            return !tagManager.getTags(path).empty();
+        };
+        out.moves = SafeFileOps::findMovedFiles(rootClean, orphanHashToPath, hasTags, stale);
+        return out;
+    }));
+}
+
+void MainWindow::onRelinkFinished()
+{
+    m_relinkActive = false;
+    const SfRelinkResult res = m_relinkWatcher->result();
+    if (res.workspaceEpochAtSubmit != static_cast<quint64>(m_workspaceEpoch.load(std::memory_order_acquire)))
         return;
 
-    // Newcomers: untagged on-disk files; hash until every orphan is matched.
-    constexpr qint64 kMaxHashBytes = 256LL * 1024 * 1024;
-    constexpr int kMaxCandidatesPerRun = 500;
-    int hashed = 0;
     int relinked = 0;
-    QDirIterator it(rootClean, QDir::Files | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
-    while (it.hasNext() && !orphanHashToPath.isEmpty() && hashed < kMaxCandidatesPerRun) {
-        const QString cand = QDir::cleanPath(it.next());
-        if (PathUtils::isInDotFolder(cand, rootClean))
-            continue;
-        bool hasTags = false;
+    for (const auto &[oldPath, cand] : res.moves) {
+        if (QFile::exists(oldPath) || !QFileInfo(cand).isFile())
+            continue; // moved again or put back since
         {
             QMutexLocker locker(&tagMutex);
-            hasTags = !tagManager.getTags(cand).empty();
-        }
-        if (hasTags)
-            continue;
-        const QFileInfo fi(cand);
-        if (fi.size() <= 0 || fi.size() > kMaxHashBytes)
-            continue;
-        const QString hx = SafeFileOps::fileSha256(cand);
-        ++hashed;
-        if (hx.isEmpty())
-            continue;
-        const auto found = orphanHashToPath.constFind(hx);
-        if (found == orphanHashToPath.constEnd())
-            continue;
-
-        const QString oldPath = found.value();
-        {
-            QMutexLocker locker(&tagMutex);
+            if (tagManager.fileContentHash(oldPath).isEmpty())
+                continue; // the record was cleared or relocated since
+            const std::vector<QString> addedMeanwhile = tagManager.getTags(cand);
             tagManager.relocateFilePath(oldPath, cand, false);
+            for (const QString &t : addedMeanwhile)
+                tagManager.addTag(cand, t, false);
         }
         if (m_aiSummaryByPath.contains(oldPath))
             m_aiSummaryByPath.insert(cand, m_aiSummaryByPath.take(oldPath));
         if (m_lowConfidencePaths.remove(oldPath))
             m_lowConfidencePaths.insert(cand);
-        orphanHashToPath.remove(hx);
         ++relinked;
         qDebug() << "relinkOrphanedTags: re-attached tags" << oldPath << "->" << cand;
     }
@@ -3287,6 +3310,18 @@ void MainWindow::relinkOrphanedTagsByContentHash()
         logToUI(LanguageManager::instance()
                     .getText(QStringLiteral("tags_relinked_notice"))
                     .arg(relinked));
+        if (!m_semanticSearchWatcher->isRunning())
+            scanFiles();
+        updateTagList();
+    }
+
+    if (m_relinkAgain)
+        relinkOrphanedTagsByContentHash();
+    // A file clicked while the search ran (see enqueuePriorityAnalyzeForFileIfNeeded).
+    if (!m_relinkActive && !m_isBatchMode && m_activeAnalysisWorkers == 0
+        && !m_pendingPrioritySingleFile.isEmpty()) {
+        enqueuePriorityAnalyzeForFileIfNeeded(std::exchange(m_pendingPrioritySingleFile, QString()));
+        refreshCurrentAnalysisTargetUi();
     }
 }
 
@@ -3370,16 +3405,15 @@ void MainWindow::onSettingsPanelApplied() {
     if (newModelPath.isEmpty())
         return;
 
-    if (watcher && watcher->isRunning()) {
+    if (watcher && watcher->isRunning())
         cancelFlag.store(true);
-        watcher->future().waitForFinished();
-    }
-    if (modelLoadWatcher && modelLoadWatcher->isRunning()) {
-        modelLoadWatcher->future().waitForFinished();
-    }
 
     lblStatus->setText(LanguageManager::instance().getText(QStringLiteral("正在載入新模型… %1")).arg(newModelPath));
-    modelLoadWatcher->setFuture(QtConcurrent::run([this, newModelPath]() {
+    QFuture<SfAnalysisOutcome> analysis = watcher->future();
+    QFuture<bool> previousLoad = modelLoadWatcher->future();
+    modelLoadWatcher->setFuture(QtConcurrent::run([this, newModelPath, analysis, previousLoad]() mutable {
+        analysis.waitForFinished();
+        previousLoad.waitForFinished();
         return m_llamaEngine->loadModel(newModelPath.toStdString());
     }));
 }
@@ -3765,6 +3799,8 @@ MainWindow::~MainWindow()
     // Workers use this window's members: tell them to stop, then wait before tearing down.
     cancelFlag.store(true, std::memory_order_release);
     m_workspaceEpoch.fetch_add(1, std::memory_order_acq_rel);
+    m_previewRequest.fetch_add(1, std::memory_order_acq_rel);
+    m_fileIoPool.waitForDone();
     QThreadPool::globalInstance()->waitForDone();
     delete m_llamaEngine;
     m_llamaEngine = nullptr;
@@ -3922,7 +3958,12 @@ void MainWindow::onStartAnalysisClicked()
     const quint64 flightEpoch = static_cast<quint64>(m_workspaceEpoch.load(std::memory_order_acquire));
     m_manualAnalysisPrepEpoch = flightEpoch;
     const QString workspaceRoot = QDir::cleanPath(rootPath);
-    initialScanWatcher->setFuture(QtConcurrent::run([this, flightEpoch, workspaceRoot]() {
+    const QFuture<SfRelinkResult> relink = m_relinkWatcher->future();
+    initialScanWatcher->setFuture(QtConcurrent::run([this, flightEpoch, workspaceRoot, relink]() {
+        // The search for moved files skips tagged ones, so it must be over before tags are added.
+        while (!relink.isFinished() && !cancelFlag.load(std::memory_order_acquire)
+               && flightEpoch == static_cast<quint64>(m_workspaceEpoch.load(std::memory_order_acquire)))
+            QThread::msleep(20);
         if (flightEpoch != static_cast<quint64>(m_workspaceEpoch.load(std::memory_order_acquire)))
             return;
 
@@ -5928,6 +5969,7 @@ void MainWindow::bumpWorkspaceEpochAndPurgeStaleAsyncWork()
     // watcher->result() — cancellation can leave the result store invalid and crash in result() (SIGSEGV).
 
     m_workspaceEpoch.fetch_add(1, std::memory_order_acq_rel);
+    dropPendingPreview();
 
     m_persistRedundancyHash.clear();
     m_persistRedundancyName.clear();
@@ -5936,6 +5978,7 @@ void MainWindow::bumpWorkspaceEpochAndPurgeStaleAsyncWork()
     refreshTaskCenterRedundancyTreeUi();
 
     m_analysisUiWorkActive = false;
+    m_activeAnalysisWorkers = 0;
     m_currentAnalyzingFile.clear();
     cancelFlag.store(false, std::memory_order_release);
     m_isConsolidatingTags = false;
@@ -8002,21 +8045,6 @@ void MainWindow::runHeroSemanticSearchQuery()
         return;
     }
 
-    if (!m_llamaEngine || !m_llamaEngine->isModelLoaded()) {
-        if (modelLoadWatcher && modelLoadWatcher->isRunning())
-            modelLoadWatcher->future().waitForFinished();
-        if (!m_llamaEngine || !m_llamaEngine->isModelLoaded()) {
-            const QString modelPath = resolveModelPath();
-            if (m_llamaEngine && QFile::exists(modelPath))
-                m_llamaEngine->loadModel(modelPath.toStdString());
-        }
-    }
-    if (!m_llamaEngine || !m_llamaEngine->isModelLoaded()) {
-        QMessageBox::warning(this,
-                             QStringLiteral("Smartflie"),
-                             LanguageManager::instance().getText(QStringLiteral("模型自動載入失敗 (Auto-load failed)")));
-        return;
-    }
     if (watcher && watcher->isRunning()) {
         QMessageBox::information(this, QStringLiteral("Smartflie"),
                                  LanguageManager::instance().getText(QStringLiteral("分析進行中，請稍後再試語意搜尋。")));
@@ -8046,10 +8074,22 @@ void MainWindow::runHeroSemanticSearchQuery()
         lblStatus->setText(LanguageManager::instance().getText(QStringLiteral("語意搜尋進行中…")));
 
     const quint64 searchEpoch = static_cast<quint64>(m_workspaceEpoch.load(std::memory_order_acquire));
+    const QString modelPath = resolveModelPath();
+    QFuture<bool> modelLoad = modelLoadWatcher->future();
     m_semanticSearchWatcher->setFuture(QtConcurrent::run(
-        [rootSnap, summarySnap, userQuery, searchEpoch](TagManager *tm, QMutex *mx, LlamaEngine *eng) -> SemanticSearchWorkerResult {
+        [rootSnap, summarySnap, userQuery, searchEpoch, modelPath, modelLoad](
+            TagManager *tm, QMutex *mx, LlamaEngine *eng) mutable -> SemanticSearchWorkerResult {
             constexpr int maxFiles = 30;
             try {
+                if (!eng->isModelLoaded()) {
+                    modelLoad.waitForFinished();
+                    if (!eng->isModelLoaded() && !eng->loadModel(modelPath.toStdString())) {
+                        SemanticSearchWorkerResult errOut;
+                        errOut.workspaceEpochAtSubmit = searchEpoch;
+                        errOut.chatModelUnusable = true;
+                        return errOut;
+                    }
+                }
                 return sfRunSemanticSearchWorker(rootSnap, maxFiles, summarySnap, tm, mx, eng, userQuery, searchEpoch);
             } catch (const std::exception &e) {
                 SemanticSearchWorkerResult errOut;
@@ -8092,6 +8132,14 @@ void MainWindow::onSemanticSearchFinished()
 
     if (res.rawLlmText.trimmed().startsWith(QStringLiteral("Error:"), Qt::CaseInsensitive))
         qWarning() << "[semantic-search] LLM reported error (fallback may have been used):" << res.rawLlmText;
+
+    if (res.chatModelUnusable) {
+        setHeroSemanticBusy(false);
+        QMessageBox::warning(this,
+                             QStringLiteral("Smartflie"),
+                             LanguageManager::instance().getText(QStringLiteral("模型自動載入失敗 (Auto-load failed)")));
+        return;
+    }
 
     if (res.embeddingModelUnusable) {
         m_embeddingModelUnusable = true; // fall back to the chat model for this session
@@ -8253,24 +8301,39 @@ void MainWindow::applyTagSelectionData(const QString &data) {
     populateVirtualTagFiles(tag);
 }
 
+static QString sfPreviewTypeLine(const QMimeType &mt)
+{
+    return QStringLiteral("[ %1 %2 ]").arg(emojiForMime(mt), mimeDisplay(mt));
+}
+
+/// Worker: the slow part of a preview. An image that is much larger than the panel is scaled
+/// down here, so that showing and resizing it stays cheap on the GUI thread.
+static SfPreviewContent sfLoadPreview(const QString &absPath, bool isImage)
+{
+    SfPreviewContent out;
+    if (isImage) {
+        constexpr QSize kMaxSize(4096, 800);
+        out.image = QImage(absPath);
+        if (out.image.width() > kMaxSize.width() || out.image.height() > kMaxSize.height())
+            out.image = out.image.scaled(kMaxSize, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        return out;
+    }
+    out.text = DocumentParser::extractTextQString(absPath);
+    if (out.text.size() > 2500)
+        out.text = out.text.left(2500) + QStringLiteral("...");
+    return out;
+}
+
 void MainWindow::updatePreviewForFile(const QString &absPath) {
     QFileInfo fi(absPath);
     QMimeDatabase db;
     const QMimeType mt = db.mimeTypeForFile(fi);
-    const QString typeLine = QStringLiteral("[ %1 %2 ]").arg(emojiForMime(mt), mimeDisplay(mt));
-    auto *previewImg = dynamic_cast<ScaledPreviewImageLabel *>(lblPreviewImage);
-    const auto showPreviewText = [this]() {
-        if (m_previewBodyStack && m_previewTextScroll)
-            m_previewBodyStack->setCurrentWidget(m_previewTextScroll);
-    };
-    const auto showPreviewImage = [this]() {
-        if (m_previewBodyStack && lblPreviewImage)
-            m_previewBodyStack->setCurrentWidget(lblPreviewImage);
-    };
+    const QString typeLine = sfPreviewTypeLine(mt);
+    const bool alreadyShown = m_previewLoaded && m_previewPath == absPath;
+    const quint64 request = m_previewRequest.fetch_add(1, std::memory_order_acq_rel) + 1;
+    m_previewPath = absPath;
+    m_previewLoaded = true;
 
-    showPreviewImage();
-    if (previewImg)
-        previewImg->clearSourcePixmap();
     if (m_aiSummaryEdit) {
         const QString s = m_aiSummaryByPath.value(absPath).trimmed();
         if (!sfSummaryAcceptableForStorage(s) || !sfPathHasAnalyzableTextOrDocSuffix(absPath)) {
@@ -8280,59 +8343,85 @@ void MainWindow::updatePreviewForFile(const QString &absPath) {
         }
     }
 
-    if (!fi.exists()) {
-        showPreviewText();
-        txtPreviewText->setPlainText(typeLine + QStringLiteral("\n(檔案不存在)"));
-        return;
-    }
-
-    if (mt.name().startsWith(QStringLiteral("image/"))) {
-        QPixmap pix(absPath);
-        if (!pix.isNull() && previewImg) {
-            showPreviewImage();
-            previewImg->setSourcePixmap(pix);
-        } else {
-            showPreviewText();
-            txtPreviewText->setPlainText(typeLine + QStringLiteral("\n(無法載入圖片)"));
-        }
-        return;
-    }
-
     const QString suffix = fi.suffix().toLower();
-    if (suffix == QStringLiteral("pdf")) {
-        showPreviewText();
-        QString content = DocumentParser::extractPdfText(absPath);
-        if (content.size() > 2500) content = content.left(2500) + QStringLiteral("...");
-        if (content.trimmed().isEmpty()) {
-            content = QStringLiteral("[%1]")
-                          .arg(LanguageManager::instance().getText(QStringLiteral("無法提取文字內容（可能為掃描檔或加密）")));
+    const bool isImage = mt.name().startsWith(QStringLiteral("image/"));
+    if (fi.exists() && (isImage || suffix == QStringLiteral("pdf") || officeZipPreviewSuffixes().contains(suffix))) {
+        // Keep showing the same file while it is read again, e.g. after the list was rebuilt.
+        if (!alreadyShown) {
+            m_previewLoaded = false;
+            showPreviewText(typeLine + QLatin1Char('\n')
+                            + LanguageManager::instance().getText(QStringLiteral("preview_loading")));
         }
-        txtPreviewText->setPlainText(typeLine + QStringLiteral("\n") + content);
-        return;
-    }
-    if (officeZipPreviewSuffixes().contains(suffix)) {
-        showPreviewText();
-        QString content = DocumentParser::extractTextQString(absPath);
-        if (content.size() > 2500) content = content.left(2500) + QStringLiteral("...");
-        if (content.trimmed().isEmpty()) {
-            content = QStringLiteral("[%1]")
-                          .arg(LanguageManager::instance().getText(QStringLiteral("無法提取文字內容（可能為掃描檔或加密）")));
-        }
-        txtPreviewText->setPlainText(typeLine + QStringLiteral("\n") + content);
+        m_previewWatcher->setFuture(QtConcurrent::run(&m_fileIoPool, [this, absPath, isImage, request]() {
+            SfPreviewContent out;
+            if (m_previewRequest.load(std::memory_order_acquire) == request) // else another file was selected
+                out = sfLoadPreview(absPath, isImage);
+            out.request = request;
+            return out;
+        }));
         return;
     }
 
-    if (mt.name().startsWith(QStringLiteral("text/")) || plainTextFileSuffixes().contains(suffix)) {
-        showPreviewText();
+    if (!fi.exists()) {
+        showPreviewText(typeLine + QStringLiteral("\n(檔案不存在)"));
+    } else if (mt.name().startsWith(QStringLiteral("text/")) || plainTextFileSuffixes().contains(suffix)) {
         const QString head = DocumentParser::readPlainTextHead(absPath, 4096);
-        txtPreviewText->setPlainText(typeLine + QLatin1Char('\n')
-                                     + (head.isEmpty() && fi.size() > 0 ? QStringLiteral("(無法讀取)") : head));
+        showPreviewText(typeLine + QLatin1Char('\n')
+                        + (head.isEmpty() && fi.size() > 0 ? QStringLiteral("(無法讀取)") : head));
+    } else {
+        showPreviewText(typeLine + QStringLiteral("\n(%1)")
+                                       .arg(LanguageManager::instance().getText(QStringLiteral("二進位檔：不顯示內容"))));
+    }
+}
+
+void MainWindow::showPreviewText(const QString &text)
+{
+    if (auto *previewImg = dynamic_cast<ScaledPreviewImageLabel *>(lblPreviewImage))
+        previewImg->clearSourcePixmap();
+    if (m_previewBodyStack && m_previewTextScroll)
+        m_previewBodyStack->setCurrentWidget(m_previewTextScroll);
+    txtPreviewText->setPlainText(text);
+}
+
+void MainWindow::onPreviewLoaded()
+{
+    const SfPreviewContent res = m_previewWatcher->result();
+    if (res.request != m_previewRequest.load(std::memory_order_acquire))
+        return;
+    m_previewLoaded = true;
+
+    const QFileInfo fi(m_previewPath);
+    const QMimeType mt = QMimeDatabase().mimeTypeForFile(fi);
+    const QString typeLine = sfPreviewTypeLine(mt);
+    if (!fi.exists()) {
+        showPreviewText(typeLine + QStringLiteral("\n(檔案不存在)"));
         return;
     }
+    if (!mt.name().startsWith(QStringLiteral("image/"))) {
+        const QString content = !res.text.trimmed().isEmpty()
+                                    ? res.text
+                                    : QStringLiteral("[%1]").arg(LanguageManager::instance().getText(
+                                          QStringLiteral("無法提取文字內容（可能為掃描檔或加密）")));
+        showPreviewText(typeLine + QStringLiteral("\n") + content);
+        return;
+    }
+    auto *previewImg = dynamic_cast<ScaledPreviewImageLabel *>(lblPreviewImage);
+    if (res.image.isNull() || !previewImg) {
+        showPreviewText(typeLine + QStringLiteral("\n(無法載入圖片)"));
+        return;
+    }
+    if (m_previewBodyStack)
+        m_previewBodyStack->setCurrentWidget(previewImg);
+    previewImg->setSourcePixmap(QPixmap::fromImage(res.image));
+}
 
-    showPreviewText();
-    txtPreviewText->setPlainText(typeLine + QStringLiteral("\n(%1)")
-                                     .arg(LanguageManager::instance().getText(QStringLiteral("二進位檔：不顯示內容"))));
+void MainWindow::dropPendingPreview()
+{
+    m_previewRequest.fetch_add(1, std::memory_order_acq_rel);
+    if (!m_previewLoaded && !m_previewPath.isEmpty())
+        showPreviewText(QString());
+    m_previewPath.clear();
+    m_previewLoaded = false;
 }
 
 void MainWindow::updateTagDisplayForFile(const QString &absPath) {
@@ -8636,7 +8725,7 @@ void MainWindow::advanceBatchAfterInstantCacheResult(const QString &absPath)
     syncBatchProgressBars();
     lblStatus->setText(LanguageManager::instance().getText(QStringLiteral("分析完成（重複內容：已套用快取）")));
     updateBackgroundStatusLabel();
-    QTimer::singleShot(0, this, &MainWindow::processNextInQueue);
+    scheduleNextInQueue(0);
     refreshCurrentAnalysisTargetUi();
 }
 
@@ -8693,7 +8782,7 @@ void MainWindow::analyzeFileForPath(const QString &absPath, bool forceColdArchiv
         if (m_isBatchMode) { // e.g. moved or deleted while it was queued
             ++m_batchCompletedCount;
             syncBatchProgressBars();
-            QTimer::singleShot(0, this, &MainWindow::processNextInQueue);
+            scheduleNextInQueue(0);
         }
         return;
     }
@@ -8741,8 +8830,109 @@ void MainWindow::analyzeFileForPath(const QString &absPath, bool forceColdArchiv
         QMutexLocker locker(&tagMutex);
         contentHash = tagManager.fileContentHash(fp);
     }
-    if (contentHash.isEmpty())
-        contentHash = SafeFileOps::fileSha256(fp);
+    if (!contentHash.isEmpty()) {
+        analyzeHashedFile(fp, contentHash, force);
+        return;
+    }
+
+    // Large files take seconds to hash; onAnalysisFinished() continues with analyzeHashedFile().
+    cancelFlag.store(false);
+    showAnalysisWorkStarted(fp);
+    const quint64 flightEpoch = static_cast<quint64>(m_workspaceEpoch.load(std::memory_order_acquire));
+    m_activeAnalysisWorkers = 1;
+    watcher->setFuture(QtConcurrent::run(&m_fileIoPool, [this, fp, force, flightEpoch]() {
+        SfAnalysisOutcome out;
+        out.workspaceEpochAtSubmit = flightEpoch;
+        out.filePath = fp;
+        out.hashOnly = true;
+        out.forceReanalyze = force;
+        out.contentHash = SafeFileOps::fileSha256(fp, [this, flightEpoch, &out]() {
+            out.cancelled = analysisAborted(flightEpoch);
+            return out.cancelled;
+        });
+        return out;
+    }));
+    refreshFileAndFolderAnalysisIndicators();
+    ensureAnalysisIndicatorTimer();
+}
+
+bool MainWindow::analysisAborted(quint64 flightEpoch) const
+{
+    return cancelFlag.load(std::memory_order_acquire)
+           || flightEpoch != static_cast<quint64>(m_workspaceEpoch.load(std::memory_order_acquire));
+}
+
+void MainWindow::showAnalysisWorkStarted(const QString &fp)
+{
+    setUiBusy(true);
+    lblStatus->setText(tr("Preparing…"));
+    m_currentAnalyzingFile = fp;
+    m_analysisUiWorkActive = true;
+    updateBackgroundStatusLabel();
+    refreshCurrentAnalysisTargetUi();
+    syncFolderNavigationLockState();
+    startAnalysisSpinnerForPath(fp);
+}
+
+/// Worker: text for the model. Sets \a metadataOnly when there is no readable content, and
+/// \a lowConfidence when the classification can only be a guess.
+static QString sfBuildAnalysisContent(const QString &fp, bool *metadataOnly, bool *lowConfidence)
+{
+    const QFileInfo fi(fp);
+    const QString suffix = fi.suffix().toLower();
+    const QSet<QString> zipXmlExtractable = zipOrPdfTextExtractSuffixes();
+    const QSet<QString> legacyBinaryBlocked = {QStringLiteral("doc"), QStringLiteral("xls"), QStringLiteral("ppt")};
+    const bool isTextExt =
+        (plainTextFileSuffixes().contains(suffix) || zipXmlExtractable.contains(suffix))
+        && !legacyBinaryBlocked.contains(suffix);
+    QString contentQ;
+    if (isTextExt) {
+        if (suffix == QStringLiteral("pdf") || zipXmlExtractable.contains(suffix)) {
+            contentQ = DocumentParser::extractTextForAi(fp, metadataOnly);
+        } else {
+            contentQ = DocumentParser::truncateForAi(DocumentParser::readPlainTextHead(fp, 8000));
+        }
+    }
+
+    if (zipXmlExtractable.contains(suffix) && suffix != QStringLiteral("pdf")
+        && contentQ.trimmed().isEmpty() && !*metadataOnly) {
+        qDebug() << "MainWindow: extract empty for Office; using filename stub" << suffix << fp;
+        contentQ = QStringLiteral("[Text extraction empty — filename: %1]").arg(fi.fileName());
+    }
+
+    if (*metadataOnly && contentQ.trimmed().isEmpty()) {
+        contentQ = QStringLiteral("[Metadata-only classification — filename: %1]").arg(fi.fileName());
+    }
+
+    // Unreadable files (images, binaries such as SQLite .db, unknown types): no text layer
+    // exists, so classify from rich metadata (filename + MIME + size + date +
+    // image dimensions) rather than skipping the file entirely.
+    if (contentQ.trimmed().isEmpty()) {
+        const QString meta = DocumentParser::extractMetadataContext(fp);
+        if (!meta.trimmed().isEmpty()) {
+            contentQ = meta;
+            *metadataOnly = true; // reuse the metadata-only path (low-confidence, no hallucination)
+            *lowConfidence = true;
+        }
+    }
+
+    // Enrich sparse content with parent folder context so LLM has more signal
+    if (!*metadataOnly && contentQ.trimmed().size() < 50) {
+        *lowConfidence = true;
+        const QString parentFolder = fi.dir().dirName();
+        if (!parentFolder.isEmpty() && parentFolder != QStringLiteral("."))
+            contentQ.prepend(QStringLiteral("[Parent folder: %1]\n").arg(parentFolder));
+        const qint64 fileSizeKb = fi.size() / 1024;
+        contentQ += QStringLiteral("\n[Size: %1 KB, Modified: %2]")
+            .arg(fileSizeKb)
+            .arg(fi.lastModified().toString(QStringLiteral("yyyy-MM-dd")));
+    }
+    return contentQ;
+}
+
+void MainWindow::analyzeHashedFile(const QString &fp, const QString &contentHash, bool force)
+{
+    const QFileInfo fi(fp);
     primeAnalysisCacheFromDisk(contentHash);
     if (m_o1CacheBypassEnabled && !force && !contentHash.isEmpty()
         && m_analysisByContentHash.contains(contentHash)) {
@@ -8777,26 +8967,21 @@ void MainWindow::analyzeFileForPath(const QString &absPath, bool forceColdArchiv
     if (m_isBatchMode
         && m_semanticSearchWatcher && m_semanticSearchWatcher->isRunning()) {
         m_analysisQueue.prepend(fp);
-        QTimer::singleShot(1000, this, &MainWindow::processNextInQueue);
+        scheduleNextInQueue(1000);
         return;
     }
     if (m_semanticSearchWatcher && m_semanticSearchWatcher->isRunning()) {
         QMessageBox::information(this, QStringLiteral("Smartflie"),
                                  QStringLiteral("語意搜尋進行中，請稍後再試分析。"));
+        m_currentAnalyzingFile.clear();
+        refreshCurrentAnalysisTargetUi();
+        lblStatus->setText(LanguageManager::instance().getText(QStringLiteral("已取消")));
         return;
     }
 
     m_forceReanalyzePaths.remove(fp);
     cancelFlag.store(false);
-    setUiBusy(true);
-    lblStatus->setText(tr("Preparing…"));
-
-    m_currentAnalyzingFile = fp;
-    m_analysisUiWorkActive = true;
-    updateBackgroundStatusLabel();
-    refreshCurrentAnalysisTargetUi();
-    syncFolderNavigationLockState();
-    startAnalysisSpinnerForPath(fp);
+    showAnalysisWorkStarted(fp);
     const QString filename = fi.fileName();
     // IMPORTANT: Do NOT feed full historical tags into the prompt.
     // It causes "prompt contamination" where prior institution names get repeated.
@@ -8842,76 +9027,37 @@ void MainWindow::analyzeFileForPath(const QString &absPath, bool forceColdArchiv
     }();
 
     const QString suffix = fi.suffix().toLower();
-    const QSet<QString> zipXmlExtractable = zipOrPdfTextExtractSuffixes();
-    const QSet<QString> legacyBinaryBlocked = {QStringLiteral("doc"), QStringLiteral("xls"), QStringLiteral("ppt")};
-    const bool isTextExt =
-        (plainTextFileSuffixes().contains(suffix) || zipXmlExtractable.contains(suffix))
-        && !legacyBinaryBlocked.contains(suffix);
-    QString contentQ;
-    bool pdfMetadataOnly = false;
-    if (isTextExt) {
-        if (suffix == QStringLiteral("pdf") || zipXmlExtractable.contains(suffix)) {
-            contentQ = DocumentParser::extractTextForAi(fp, &pdfMetadataOnly);
-        } else {
-            contentQ = DocumentParser::truncateForAi(DocumentParser::readPlainTextHead(fp, 8000));
-        }
-    }
-
-    if (zipXmlExtractable.contains(suffix) && suffix != QStringLiteral("pdf")
-        && contentQ.trimmed().isEmpty() && !pdfMetadataOnly) {
-        qDebug() << "MainWindow: extract empty for Office; using filename stub" << suffix << fp;
-        contentQ = QStringLiteral("[Text extraction empty — filename: %1]").arg(filename);
-    }
-
-    if (pdfMetadataOnly && contentQ.trimmed().isEmpty()) {
-        contentQ = QStringLiteral("[Metadata-only classification — filename: %1]").arg(filename);
-    }
-
-    // Unreadable files (images, binaries such as SQLite .db, unknown types): no text layer
-    // exists, so classify from rich metadata (filename + MIME + size + date +
-    // image dimensions) rather than skipping the file entirely.
-    if (contentQ.trimmed().isEmpty()) {
-        const QString meta = DocumentParser::extractMetadataContext(fp);
-        if (!meta.trimmed().isEmpty()) {
-            contentQ = meta;
-            pdfMetadataOnly = true; // reuse the metadata-only path (low-confidence, no hallucination)
-            m_lowConfidencePaths.insert(QDir::cleanPath(fp));
-        }
-    }
-
-    // Enrich sparse content with parent folder context so LLM has more signal
-    if (!pdfMetadataOnly && contentQ.trimmed().size() < 50) {
-        m_lowConfidencePaths.insert(QDir::cleanPath(fp));
-        const QString parentFolder = fi.dir().dirName();
-        if (!parentFolder.isEmpty() && parentFolder != QStringLiteral("."))
-            contentQ.prepend(QStringLiteral("[Parent folder: %1]\n").arg(parentFolder));
-        const qint64 fileSizeKb = fi.size() / 1024;
-        contentQ += QStringLiteral("\n[Size: %1 KB, Modified: %2]")
-            .arg(fileSizeKb)
-            .arg(fi.lastModified().toString(QStringLiteral("yyyy-MM-dd")));
-    }
-
-    const bool contentReadable =
-        pdfMetadataOnly || !contentQ.trimmed().isEmpty() || contentQ.trimmed().size() > 10;
-    const std::string content = contentQ.toStdString();
-
     lblStatus->setText(LanguageManager::instance().getText(QStringLiteral("分析中…")));
 
     const quint64 flightEpoch = static_cast<quint64>(m_workspaceEpoch.load(std::memory_order_acquire));
     QFuture<SfAnalysisOutcome> future = QtConcurrent::run(
-        [this, flightEpoch, filename, content, rejectedTagsCsv, existingTags, contentReadable, suffix,
-         pdfMetadataOnly, correctionExamples]() {
-            std::string raw = m_llamaEngine->suggestTags(filename.toStdString(),
-                                                       content,
-                                                       rejectedTagsCsv.toStdString(),
-                                                       existingTags.toStdString(),
-                                                       contentReadable,
-                                                       suffix.toStdString(),
-                                                       pdfMetadataOnly,
-                                                       correctionExamples.toStdString());
-            return SfAnalysisOutcome{std::move(raw), flightEpoch};
+        [this, flightEpoch, fp, filename, rejectedTagsCsv, existingTags, suffix, correctionExamples]() {
+            SfAnalysisOutcome out;
+            out.workspaceEpochAtSubmit = flightEpoch;
+            out.filePath = fp;
+            bool metadataOnly = false;
+            const QString content = sfBuildAnalysisContent(fp, &metadataOnly, &out.lowConfidence);
+            const bool contentReadable = metadataOnly || !content.trimmed().isEmpty();
+            out.cancelled = analysisAborted(flightEpoch);
+            if (out.cancelled)
+                return out;
+            out.raw = m_llamaEngine->suggestTags(filename.toStdString(),
+                                                 content.toStdString(),
+                                                 rejectedTagsCsv.toStdString(),
+                                                 existingTags.toStdString(),
+                                                 contentReadable,
+                                                 suffix.toStdString(),
+                                                 metadataOnly,
+                                                 correctionExamples.toStdString());
+            if (out.raw.rfind("Error:", 0) != 0) {
+                out.contentHash = SafeFileOps::fileSha256(fp, [this, flightEpoch, &out]() {
+                    out.cancelled = analysisAborted(flightEpoch);
+                    return out.cancelled;
+                });
+            }
+            return out;
         });
-    ++m_activeAnalysisWorkers;
+    m_activeAnalysisWorkers = 1;
     watcher->setFuture(future);
     refreshFileAndFolderAnalysisIndicators();
     ensureAnalysisIndicatorTimer();
@@ -8988,9 +9134,15 @@ void MainWindow::setBatchPaused(bool paused)
         updateBackgroundStatusLabel();
     } else {
         logToUI(lm.getText(QStringLiteral("batch_resumed_notice")));
-        if (m_isBatchMode)
+        // While a file is in flight, its completion continues the queue.
+        if (m_isBatchMode && m_activeAnalysisWorkers == 0)
             processNextInQueue();
     }
+}
+
+void MainWindow::scheduleNextInQueue(int delayMs)
+{
+    m_nextInQueueTimer->start(delayMs);
 }
 
 void MainWindow::startBatchAnalysis() {
@@ -9018,6 +9170,7 @@ void MainWindow::startBatchAnalysis(const QStringList &explicitPaths) {
 }
 
 void MainWindow::processNextInQueue() {
+    m_nextInQueueTimer->stop();
     if (!m_isBatchMode) return;
 
     if (cancelFlag.load(std::memory_order_acquire)) {
@@ -9098,6 +9251,16 @@ void MainWindow::processNextInQueue() {
     if (m_analysisQueue.isEmpty()) {
         m_currentAnalyzingFile.clear();
         tryFinalizeBatchAnalysis();
+        return;
+    }
+
+    // Wait without blocking: for the model, for a search that uses it, or for the tags of moved files.
+    const bool modelLoading = modelLoadWatcher && modelLoadWatcher->isRunning();
+    if (modelLoading || m_relinkActive || (m_semanticSearchWatcher && m_semanticSearchWatcher->isRunning())) {
+        if (modelLoading)
+            lblStatus->setText(LanguageManager::instance().getText(QStringLiteral("等待模型載入完成…")));
+        updateBackgroundStatusLabel();
+        scheduleNextInQueue(250);
         return;
     }
 
@@ -9237,7 +9400,7 @@ void MainWindow::applyPresetBypassAnalysis(const QString &fp, const QString &sum
         syncBatchProgressBars();
         lblStatus->setText(LanguageManager::instance().getText(QStringLiteral("分析完成")));
         updateBackgroundStatusLabel();
-        QTimer::singleShot(0, this, &MainWindow::processNextInQueue);
+        scheduleNextInQueue(0);
         refreshCurrentAnalysisTargetUi();
         return;
     }
@@ -9288,7 +9451,7 @@ void MainWindow::applyColdArchiveAnalysis(const QString &fp, const QString &summ
         syncBatchProgressBars();
         lblStatus->setText(LanguageManager::instance().getText(QStringLiteral("分析完成")));
         updateBackgroundStatusLabel();
-        QTimer::singleShot(0, this, &MainWindow::processNextInQueue);
+        scheduleNextInQueue(0);
         refreshCurrentAnalysisTargetUi();
         return;
     }
@@ -9626,12 +9789,10 @@ void MainWindow::persistAnalysisResultForFile(const QString &filePath,
     }
 
     int tagAddCount = 0;
-    QString persistedHash = contentHashHex;
+    const QString persistedHash = contentHashHex; // empty if the file could not be read
     {
         QMutexLocker locker(&tagMutex);
         if (!persistObj.value(QStringLiteral("skip_content_hash")).toBool()) {
-            if (persistedHash.isEmpty())
-                persistedHash = SafeFileOps::fileSha256(fp);
             if (!persistedHash.isEmpty()) {
                 tagManager.recordHashAnalysis(persistedHash, persistObj, false);
                 tagManager.setFileContentHash(fp, persistedHash, false);
@@ -9991,7 +10152,11 @@ void MainWindow::onAnalysisFinished() {
 
     setUiBusy(false);
 
-    const QString fp = m_currentAnalyzingFile.isEmpty() ? currentFilePath() : m_currentAnalyzingFile;
+    QString fp = outcome.filePath;
+    if (fp.isEmpty())
+        fp = m_currentAnalyzingFile.isEmpty() ? currentFilePath() : m_currentAnalyzingFile;
+    if (outcome.lowConfidence)
+        m_lowConfidencePaths.insert(fp);
     QStringList rejectedTagsForFile;
     {
         QMutexLocker locker(&tagMutex);
@@ -10004,7 +10169,7 @@ void MainWindow::onAnalysisFinished() {
     // clicked meanwhile) would wait forever. processNextInQueue() also ends cancelled batches.
     const auto continueQueue = [this, fp]() {
         if (m_isBatchMode) {
-            QTimer::singleShot(100, this, &MainWindow::processNextInQueue);
+            scheduleNextInQueue(100);
         } else if (!m_pendingPrioritySingleFile.isEmpty()) {
             const QString nextP = QDir::cleanPath(m_pendingPrioritySingleFile);
             m_pendingPrioritySingleFile.clear();
@@ -10012,6 +10177,16 @@ void MainWindow::onAnalysisFinished() {
                 QTimer::singleShot(0, this, [this, nextP]() { analyzeFileForPath(nextP, true); });
         }
     };
+
+    if (outcome.hashOnly && !outcome.cancelled && !cancelFlag.load(std::memory_order_acquire)
+        && QFileInfo(fp).isFile()) {
+        finishWorker();
+        clearAnalysisWorkFlagsAndSyncUi();
+        analyzeHashedFile(fp, outcome.contentHash, outcome.forceReanalyze);
+        if (!m_isBatchMode && m_activeAnalysisWorkers == 0)
+            continueQueue(); // answered from the cache; another file may have been clicked meanwhile
+        return;
+    }
 
     if (raw.rfind("Error:", 0) == 0) {
         const bool cancelled = raw.rfind("Error: Cancelled", 0) == 0
@@ -10040,8 +10215,21 @@ void MainWindow::onAnalysisFinished() {
         return;
     }
 
-    if (cancelFlag.load(std::memory_order_acquire)) {
+    if (outcome.cancelled || cancelFlag.load(std::memory_order_acquire)) {
         lblStatus->setText(LanguageManager::instance().getText(QStringLiteral("已取消")));
+        m_currentAnalyzingFile.clear();
+        refreshCurrentAnalysisTargetUi();
+        finishWorker();
+        clearAnalysisWorkFlagsAndSyncUi();
+        continueQueue();
+        return;
+    }
+
+    if (!fp.isEmpty() && !QFileInfo(fp).isFile()) { // moved or deleted while it was analysed
+        lblStatus->setText(LanguageManager::instance().getText(QStringLiteral("此項目不可分析")));
+        if (m_isBatchMode)
+            ++m_batchCompletedCount;
+        updateBackgroundStatusLabel();
         m_currentAnalyzingFile.clear();
         refreshCurrentAnalysisTargetUi();
         finishWorker();
@@ -10173,7 +10361,7 @@ void MainWindow::onAnalysisFinished() {
         lblStatus->setText(LanguageManager::instance().getText(QStringLiteral("分析完成（無選取檔案）")));
         if (m_isBatchMode) {
             ++m_batchCompletedCount;
-            QTimer::singleShot(100, this, &MainWindow::processNextInQueue);
+            scheduleNextInQueue(100);
         }
         updateBackgroundStatusLabel();
         m_currentAnalyzingFile.clear();
@@ -10190,7 +10378,7 @@ void MainWindow::onAnalysisFinished() {
     QString persistedHash;
     QJsonObject persistedCache;
     {
-        const QString hx = SafeFileOps::fileSha256(fp);
+        const QString &hx = outcome.contentHash;
         if (!hx.isEmpty() && sfSummaryAcceptableForStorage(summary)) {
             QJsonObject cache;
             cache.insert(QStringLiteral("summary"), summary);
