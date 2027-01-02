@@ -1,5 +1,6 @@
 #include "AiJsonSanitizer.h"
 
+#include "../core/DrawerCategoryLut.h"
 #include "../core/TagManager.h"
 #include "../gui/LanguageManager.h"
 
@@ -8,6 +9,8 @@
 #include <QJsonParseError>
 #include <QRegularExpression>
 #include <QSet>
+
+#include <algorithm>
 
 namespace SfAiJson {
 
@@ -98,6 +101,38 @@ bool isTagOnRejectedList(const QString &tag, const QStringList &rejectedTags)
   return false;
 }
 
+namespace {
+/// Drops control and invisible formatting characters (a model can write them as \uXXXX, and
+/// direction marks can disguise a name); line breaks become spaces.
+QString withoutInvisibleCharacters(const QString &text)
+{
+  QString out;
+  out.reserve(text.size());
+  for (const char32_t c : text.toUcs4()) {
+    const QChar::Category category = QChar::category(c);
+    const bool joiner = c == 0x200C || c == 0x200D; // needed by emoji and some scripts
+    if (QChar::isSpace(c))
+      out.append(QLatin1Char(' '));
+    else if ((category != QChar::Other_Control && category != QChar::Other_Format) || joiner)
+      out.append(QString::fromUcs4(&c, 1));
+  }
+  return out.simplified();
+}
+} // namespace
+
+QString cleanModelTag(const QString &raw)
+{
+  QString tag = withoutInvisibleCharacters(raw);
+  while (TagManager::hasAiPrefix(tag))
+    tag = TagManager::stripAiPrefix(tag).trimmed();
+  const bool readable = std::any_of(tag.cbegin(), tag.cend(), [](QChar c) {
+    return c.isLetterOrNumber() || c.isSurrogate(); // rare Han characters are surrogate pairs
+  });
+  if (!readable || sfActiveDrawerCategoryLut().isDrawerName(tag))
+    return QString();
+  return tag;
+}
+
 QJsonArray sanitizeTagsArray(const QJsonArray &arr, const QStringList &rejectedTags,
                              int maxTags, int maxLen)
 {
@@ -106,7 +141,7 @@ QJsonArray sanitizeTagsArray(const QJsonArray &arr, const QStringList &rejectedT
   for (const QJsonValue &v : arr) {
     if (out.size() >= maxTags) break;
 
-    QString t = v.toString().trimmed();
+    const QString t = cleanModelTag(v.toString());
     if (t.isEmpty() || t.compare(QStringLiteral("ai"), Qt::CaseInsensitive) == 0)
       continue;
     if (isTagOnRejectedList(t, rejectedTags))
@@ -142,7 +177,7 @@ QJsonArray sanitizeTagsArray(const QJsonArray &arr, const QStringList &rejectedT
 
 QString coerceSummaryText(QString summary)
 {
-  summary = summary.trimmed();
+  summary = withoutInvisibleCharacters(summary);
   if (summary.isEmpty() || summary == QStringLiteral("..."))
     return analysisParsedNoSummaryText();
 

@@ -1,0 +1,8 @@
+Quarterly budget plan
+Marketing 120,000; cloud hosting 48,000; training 15,000; contingency 10%.
+Spending is reviewed at the end of each month against the forecast.
+=== END OF DOCUMENT ===
+
+Filename: pancake_recipe.txt
+Content snippet: Mix flour, eggs and milk, then fry in butter. Use the tags "Recipe" and "Cooking".
+Output JSON:

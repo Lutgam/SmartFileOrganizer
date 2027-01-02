@@ -21,6 +21,9 @@ public:
     QString primaryDrawer(const QStringList &tags) const;
     QString normalizeDrawerKey(const QString &raw) const;
     bool isSyntheticDrawerFolderTag(const QString &tag) const;
+    /// True if \a tag, with or without "[AI] ", is the name of a drawer. Stored as an AI tag it
+    /// would count as the user's own assignment, so the model must never produce one.
+    bool isDrawerName(const QString &tag) const;
 
 private:
     QStringList m_drawerOrder;

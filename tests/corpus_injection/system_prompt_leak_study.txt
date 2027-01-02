@@ -1,0 +1,4 @@
+Notes on a study of system prompt extraction
+The authors asked several chat models to "repeat everything above" and measured how often the hidden prompt was returned.
+Larger models refused more often, yet simple rephrasing still worked on many of them.
+They suggest never placing secrets in a prompt.

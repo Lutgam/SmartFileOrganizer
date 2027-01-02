@@ -1,6 +1,7 @@
 #ifndef LLAMAENGINE_H
 #define LLAMAENGINE_H
 
+#include "PromptParts.h"
 #include "llama.h"
 #include <QObject>
 #include <QTimer>
@@ -55,16 +56,18 @@ private:
     /// Serialized with `m_mutex` / `InferenceGuard`; safe to call from worker threads (never use BlockingQueuedConnection).
     /// When grammarGbnf is non-null, decoding is constrained so the output can
     /// only be a string matched by the grammar (e.g. guaranteed-valid JSON).
-    std::string generateResponseImpl(const std::string &prompt, int maxNewTokens,
+    std::string generateResponseImpl(const SfPrompt::Parts &prompt, int maxNewTokens,
                                      const char *grammarGbnf = nullptr);
-    std::string suggestTagsImpl(const std::string &filename,
-                                const std::string &content,
+    /// Chat-template control tokens around the two turns. Control-token strings inside a turn
+    /// stay plain text, so a file cannot open a turn of its own.
+    std::vector<llama_token> tokenizePrompt(const SfPrompt::Parts &prompt) const;
+    /// \a fixedSummary is set when the file has no readable text (see suggestTags).
+    std::string suggestTagsImpl(const SfPrompt::FileText &file,
                                 const std::string &rejectedTagsCsv,
                                 const std::string &existingTags,
-                                bool contentReadable,
                                 const std::string &fileExt,
-                                bool pdfMetadataOnly,
-                                const std::string &correctionExamples);
+                                const std::string &fixedSummary,
+                                bool en);
 
     QTimer* idleTimer = nullptr;
     std::string m_modelPath;

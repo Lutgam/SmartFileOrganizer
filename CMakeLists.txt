@@ -73,6 +73,8 @@ add_library(sfo_core STATIC
     src/gui/LanguageManager.h
     src/ai/AiJsonSanitizer.cpp
     src/ai/AiJsonSanitizer.h
+    src/ai/PromptParts.cpp
+    src/ai/PromptParts.h
     ${miniz_SOURCE_DIR}/miniz.c
 )
 
@@ -165,6 +167,7 @@ if (Qt6Test_FOUND)
     sfo_add_test(test_drawerlut)
     sfo_add_test(test_documentparser)
     sfo_add_test(test_aijson)
+    sfo_add_test(test_promptparts)
     sfo_add_test(test_autorules)
     sfo_add_test(test_safefileops)
     sfo_add_test(test_drawerclassifier)
