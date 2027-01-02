@@ -224,6 +224,7 @@ signals:
 
 private:
     friend class AiTagDropTreeWidget;
+    friend class AppDriver; // tests/AppDriver.h
     enum class FileListMode { PhysicalFolder, VirtualTag, SemanticResults };
 
     // ===== Layout =====

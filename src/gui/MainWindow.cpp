@@ -5614,6 +5614,10 @@ bool MainWindow::moveFileWithJournal(const QString &from, const QString &to)
         return false;
     if (!SafeFileOps::moveFile(from, to))
         return false;
+    if (m_aiSummaryByPath.contains(from)) // or the file would look unanalysed until the next start
+        m_aiSummaryByPath.insert(to, m_aiSummaryByPath.take(from));
+    if (m_lowConfidencePaths.remove(from))
+        m_lowConfidencePaths.insert(to);
     QMutexLocker locker(&tagMutex);
     tagManager.relocateFilePath(from, to, false);
     return true;
@@ -5756,7 +5760,16 @@ void MainWindow::archiveFilesWithDialog(const QStringList &filesToMove)
     auto &lm = LanguageManager::instance();
     const QString rootClean = QDir::cleanPath(rootPath);
 
-    ArchiveDialog dialog(filesToMove, rootClean, this);
+    // The app's own file: once moved, the next start would replace it with the default categories.
+    QStringList candidates = filesToMove;
+    candidates.removeAll(QDir::cleanPath(categoriesConfigPath()));
+    if (candidates.isEmpty()) {
+        QMessageBox::information(this, lm.getText(QStringLiteral("physical_archive_confirm_title")),
+                                 lm.getText(QStringLiteral("physical_archive_no_moves")));
+        return;
+    }
+
+    ArchiveDialog dialog(candidates, rootClean, this);
     dialog.resize(500, 400);
     if (dialog.exec() != QDialog::Accepted)
         return;

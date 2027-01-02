@@ -54,7 +54,7 @@ SmartFile Organizer 是一款 **隱私優先（100% 本地運算）** 的 AI 檔
 * **語言**: C++20
 * **AI**: llama.cpp（GGUF；聊天模型 + embedding 模型）
 * **持久化**: JSON metadata + QSettings + 二進位向量索引
-* **測試**: Qt Test（7 個測試套件），GitHub Actions CI（macOS、Windows、Linux 都會建置、跑測試並實際啟動程式）
+* **測試**: Qt Test（7 個單元測試套件，加上操作真實主視窗的端對端測試），GitHub Actions CI（macOS、Windows、Linux 都會建置、跑測試並實際啟動程式）
 
 ## 🏗️ 架構
 
@@ -108,7 +108,7 @@ cmake --build build --parallel
 
 1. 首次啟動若無模型，會引導您**一鍵下載建議模型**（Qwen2.5-3B + BGE-M3，含進度與完整性驗證）；也可在設定中手動指定任何 `.gguf`。
 2. 選擇工作區資料夾 → 點「開始 AI 智能分析」。
-3. 跑單元測試：`ctest --test-dir build --output-on-failure`
+3. 跑測試：`ctest --test-dir build --output-on-failure`。`test_e2e_model` 需要真實模型，未設定 `SFO_E2E_MODEL=模型路徑.gguf` 時會略過；另可用 `SFO_E2E_EMBEDDING_MODEL` 指定 BGE-M3。
 
 ## 📁 專案結構
 
@@ -116,7 +116,7 @@ cmake --build build --parallel
 src/core/   TagManager、DocumentParser、分類 LUT、規則引擎（純邏輯、可測試）
 src/ai/     LlamaEngine（LLM）、EmbeddingEngine（向量）、輸出防護層
 src/gui/    MainWindow、設定、模型下載器、規則管理、關聯圖譜
-tests/      Qt Test 單元測試（CI 自動執行）
+tests/      Qt Test 單元測試與端對端測試（CI 自動執行）
 tools/      sfo_eval 量化評估 CLI
 ```
 
