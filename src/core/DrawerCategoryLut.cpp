@@ -340,7 +340,7 @@ bool SfDrawerCategoryLut::isSyntheticDrawerFolderTag(const QString &tag) const
     for (const QString &dk : m_drawerOrder) {
         if (dk == kMiscDrawer)
             continue;
-        if (nt == QStringLiteral("[AI] ") + dk)
+        if (nt.compare(QStringLiteral("[AI] ") + dk, Qt::CaseInsensitive) == 0) // tags are stored in lower case
             return true;
     }
     return false;

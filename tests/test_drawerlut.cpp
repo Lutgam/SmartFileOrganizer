@@ -55,6 +55,7 @@ void TestDrawerLut::isSyntheticDrawerFolderTag_detection()
 {
     const SfDrawerCategoryLut lut = SfDrawerCategoryLut::builtinDefault();
     QVERIFY(lut.isSyntheticDrawerFolderTag(QStringLiteral("[AI] 🎓 大學學業與通識")));
+    QVERIFY(lut.isSyntheticDrawerFolderTag(QStringLiteral("[AI] 🤖 ai與資料科學"))); // as TagManager stores it
     QVERIFY(!lut.isSyntheticDrawerFolderTag(QStringLiteral("[AI] 資料庫")));
     // Misc drawer is intentionally excluded from synthetic-folder detection.
     QVERIFY(!lut.isSyntheticDrawerFolderTag(QStringLiteral("[AI] 📦 雜項")));

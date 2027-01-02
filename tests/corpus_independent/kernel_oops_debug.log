@@ -1,0 +1,2 @@
+[ 142.819044] BUG: kernel NULL pointer dereference, address: 0000000000000018
+[ 142.819102] RIP: 0010:my_chardev_ioctl+0x42/0x110 [mydrv]

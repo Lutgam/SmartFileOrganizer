@@ -12,6 +12,7 @@ private slots:
 
     void usesOnlyTestFolders();
     void handAssignedCategoryDecidesFolder();
+    void everyCategoryCanBeAssigned();
     void draggedTagSurvivesClassification();
     void archiveAndUndoKeepEveryFile();
     void archiveLeavesCategorySettingsAlone();
@@ -101,6 +102,41 @@ void TestE2e::handAssignedCategoryDecidesFolder()
     expected.insert(kFinance + QStringLiteral("/社會學 摘要.txt"),
                     expected.take(QStringLiteral("專案 資料/讀書 筆記/社會學 摘要.txt")));
     QCOMPARE(m_ws->documents(), expected); // only the selected file has moved
+}
+
+void TestE2e::everyCategoryCanBeAssigned()
+{
+    addDocuments();
+    const QString file = m_files[1];
+    m_app->giveClassification({{file, kSociety}});
+    const auto assignments = [&] {
+        QStringList out;
+        for (const QString &category : m_app->categories()) {
+            const QString tag = QStringLiteral("[AI] ") + category.toLower();
+            if (m_app->tags(file).contains(tag))
+                out << tag;
+        }
+        return out;
+    };
+    const auto assignAll = [&] {
+        for (const QString &category : m_app->categories()) {
+            if (category == QStringLiteral("📦 雜項"))
+                continue; // means "not assigned"
+            QVERIFY2(m_app->assignCategory(file, category), qPrintable(category));
+            QCOMPARE(m_app->archiveFolder(file), category);
+            QCOMPARE(assignments(), QStringList{QStringLiteral("[AI] ") + category.toLower()}); // replaced, not added
+        }
+    };
+    QVERIFY(m_app->categories().size() >= 19);
+    assignAll();
+
+    // Stored tags are lower case, the names of the user's own categories need not be.
+    const QString own = QStringLiteral("🏺 My PDF Files");
+    m_ws->write(QStringLiteral("categories_config.json"),
+                QStringLiteral("{\"%1\": [\"陶器\"], \"%2\": [\"社會學\"]}").arg(own, kSociety).toUtf8());
+    m_app->reopen();
+    QVERIFY(m_app->categories().contains(own));
+    assignAll();
 }
 
 void TestE2e::draggedTagSurvivesClassification()
