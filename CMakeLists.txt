@@ -148,6 +148,8 @@ target_link_libraries(SmartFileOrganizer PRIVATE sfo_gui)
 # --- Headless evaluation runner (quantitative accuracy / throughput report) ---
 add_executable(sfo_eval tools/EvalRunner.cpp)
 target_link_libraries(sfo_eval PRIVATE sfo_ai)
+add_executable(sfo_context_study tools/ContextStudy.cpp)
+target_link_libraries(sfo_context_study PRIVATE sfo_ai)
 
 if(WIN32)
     set_property(TARGET SmartFileOrganizer PROPERTY WIN32_EXECUTABLE ON)
