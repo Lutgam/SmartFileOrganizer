@@ -643,6 +643,14 @@ QString LanguageManager::getText(const QString &key) const {
         return en ? QStringLiteral("[Keep AI default (metadata tags)]")
                   : QStringLiteral("[維持 AI 預設分類 (使用 Metadata 標籤)]");
     }
+    if (key == QStringLiteral("archive_plan_hint"))
+        return en ? QStringLiteral("Uncheck a file to leave it where it is. The folder is only a suggestion and may be "
+                                   "wrong: click it to choose another. The closest categories come first.")
+                  : QStringLiteral("取消勾選的檔案會留在原地。「歸到」只是建議，可能不對，點一下可以改；最上面幾個是最接近的分類。");
+    if (key == QStringLiteral("archive_column_file"))
+        return en ? QStringLiteral("File") : QStringLiteral("檔案");
+    if (key == QStringLiteral("archive_column_folder"))
+        return en ? QStringLiteral("Move to") : QStringLiteral("歸到");
     if (key == QStringLiteral("archive_select_folder"))
         return en ? QStringLiteral("Choose archive destination folder:")
                   : QStringLiteral("選擇歸檔目標資料夾：");

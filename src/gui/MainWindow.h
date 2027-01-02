@@ -102,6 +102,8 @@ struct TagClusterWorkerResult {
     QHash<QString, QString> newAiTagToDrawerKey;
     /// Drawer of every file, keyed by its set of tags. Empty without an embedding model.
     QHash<QString, QString> tagSetToDrawer;
+    /// The closest drawers for the same keys, best first, to choose from before archiving.
+    QHash<QString, QStringList> tagSetToSuggestions;
     quint64 workspaceEpochAtSubmit = 0;
 };
 
@@ -455,6 +457,7 @@ private:
     QMap<int, QString> m_semanticSearchIdToPath;
     QHash<QString, QString> m_aiTagToDrawerKey;
     QHash<QString, QString> m_tagSetToDrawer;
+    QHash<QString, QStringList> m_tagSetToSuggestions;
     QSet<QString> m_userAssignedTags; ///< tags the user dragged into a drawer
     bool m_tagClusterSilent = false;
     QTimer *m_drawerClassifyTimer = nullptr;
@@ -466,6 +469,9 @@ private:
     void scheduleDrawerClassification();
     void classifyBeforeArchiving(const QStringList &files);
     QString archiveFolderForFile(const QString &path) const;
+    QStringList suggestedDrawersForFile(const QString &path) const;
+    /// The user's own decision for one file. Comes before every automatic one.
+    void assignDrawerToFile(const QString &path, const QString &drawer);
     SfDrawerCategoryLut m_categoryLut;
     /// While true, directory debounce must not refresh the file list (avoids racing semantic-search UI).
     bool m_semanticSearchUiApplying = false;

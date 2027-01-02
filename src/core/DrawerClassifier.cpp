@@ -7,6 +7,7 @@
 #include <QRegularExpression>
 #include <algorithm>
 #include <cmath>
+#include <numeric>
 
 namespace {
 
@@ -16,8 +17,8 @@ const QString kMiscDrawer = QStringLiteral("📦 雜項");
 // spreads the scores and was worth 1-5 points of accuracy on the synthetic corpus.
 constexpr float kCenterWeight = 0.8f;
 
-// Below this, tags were unrelated to every drawer (correct answers start around 0.28).
-constexpr float kMinScore = 0.2f;
+// Below this, tags were unrelated to every drawer (correct answers start around 0.19).
+constexpr float kMinScore = 0.18f;
 
 QString drawerDescription(const QString &drawer)
 {
@@ -86,6 +87,7 @@ bool DrawerClassifier::build(const std::function<bool()> &cancelled)
 {
     m_prototypes.clear();
     m_center.clear();
+    m_tagSimilarities.clear();
 
     QVector<QVector<QVector<float>>> keywordVectors;
     QVector<QVector<float>> descriptionVectors;
@@ -135,6 +137,35 @@ QVector<float> DrawerClassifier::scores(const QStringList &tags) const
     const QString text = tags.join(QLatin1Char(' ')).trimmed();
     if (text.isEmpty() || m_prototypes.isEmpty())
         return {};
+    QVector<float> out = similarities(text);
+    if (out.isEmpty())
+        return {};
+
+    QVector<float> sum, highest;
+    int count = 0;
+    for (const QString &tag : tags) {
+        if (tag.trimmed().isEmpty())
+            continue;
+        auto known = m_tagSimilarities.constFind(tag);
+        if (known == m_tagSimilarities.constEnd())
+            known = m_tagSimilarities.insert(tag, similarities(tag.trimmed()));
+        const QVector<float> &s = known.value();
+        if (s.isEmpty())
+            return {};
+        if (highest.isEmpty())
+            highest = s;
+        for (qsizetype d = 0; d < s.size(); ++d)
+            highest[d] = std::max(highest[d], s[d]);
+        addTo(sum, s);
+        ++count;
+    }
+    for (qsizetype d = 0; d < out.size(); ++d)
+        out[d] = (out[d] + sum[d] / float(count) + highest[d]) / 3.0f;
+    return out;
+}
+
+QVector<float> DrawerClassifier::similarities(const QString &text) const
+{
     const QVector<float> raw = m_embed(text);
     if (raw.size() != m_center.size())
         return {};
@@ -155,6 +186,19 @@ QString DrawerClassifier::bestDrawer(const QVector<float> &scores) const
     if (best == scores.end() || *best < kMinScore || scores.size() != m_drawers.size())
         return kMiscDrawer;
     return m_drawers[best - scores.begin()];
+}
+
+QStringList DrawerClassifier::closestDrawers(const QVector<float> &scores, int count) const
+{
+    if (scores.size() != m_drawers.size())
+        return {};
+    QVector<qsizetype> order(scores.size());
+    std::iota(order.begin(), order.end(), qsizetype(0));
+    std::stable_sort(order.begin(), order.end(), [&](qsizetype a, qsizetype b) { return scores[a] > scores[b]; });
+    QStringList out;
+    for (qsizetype i = 0; i < std::min<qsizetype>(count, order.size()); ++i)
+        out << m_drawers[order[i]];
+    return out;
 }
 
 QByteArray DrawerClassifier::fingerprint(const QString &modelId) const
@@ -191,5 +235,6 @@ bool DrawerClassifier::restore(const QByteArray &data, const QString &modelId)
         return false;
     m_center = center;
     m_prototypes = prototypes;
+    m_tagSimilarities.clear();
     return true;
 }
