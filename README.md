@@ -1,6 +1,6 @@
 # 📂 SmartFile Organizer (智慧檔案管理系統)
 
-![Version](https://img.shields.io/badge/version-1.1.0-blue.svg)
+![Version](https://img.shields.io/badge/version-1.2.0-blue.svg)
 ![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey.svg)
 [![CI](https://github.com/Lutgam/SmartFileOrganizer/actions/workflows/ci.yml/badge.svg)](https://github.com/Lutgam/SmartFileOrganizer/actions/workflows/ci.yml)
 ![C++](https://img.shields.io/badge/C++-20-00599C?logo=c%2B%2B)
@@ -20,7 +20,7 @@ SmartFile Organizer 是一款 **隱私優先（100% 本地運算）** 的 AI 檔
 
 **檔案會被歸到正確的資料夾嗎？** 歸檔時每個檔案只會進一個資料夾，這是最嚴格的算法：
 
-| 語料 | 關鍵字表（v1.1.0） | 語意分類（v1.1.0 之後） |
+| 語料 | 關鍵字表（v1.1.0） | 語意分類（v1.2.0） |
 |---|---|---|
 | 獨立考題：95 檔 / 19 類（Qwen 2.5 3B） | 37.9% | **62.1%** |
 | 合成基準：100 檔 / 10 類（Llama 3.1 8B） | 71.0% | **87.0%** |
