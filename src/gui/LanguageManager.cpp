@@ -717,6 +717,10 @@ QString LanguageManager::getText(const QString &key) const {
     }
     if (key == QStringLiteral("classifying_files"))
         return en ? QStringLiteral("Classifying files…") : QStringLiteral("正在判斷檔案分類…");
+    if (key == QStringLiteral("checking_duplicates"))
+        return en ? QStringLiteral("Comparing file contents…") : QStringLiteral("正在比對檔案內容…");
+    if (key == QStringLiteral("preview_loading"))
+        return en ? QStringLiteral("Loading preview…") : QStringLiteral("正在載入預覽…");
     if (key == QStringLiteral("analysis_engine_error")) {
         return en ? QStringLiteral("Analysis failed; the file was left unanalyzed")
                   : QStringLiteral("分析失敗，此檔案維持未分析狀態");

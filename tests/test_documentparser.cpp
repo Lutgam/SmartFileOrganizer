@@ -1,9 +1,14 @@
 #include <QtTest/QtTest>
 #include <QTemporaryDir>
 #include <QFile>
+#include <QThread>
 
 #include "core/DocumentParser.h"
 #include "miniz.h"
+
+#include <array>
+#include <memory>
+#include <vector>
 
 /// Unit tests for DocumentParser text extraction, sanitization and truncation.
 class TestDocumentParser : public QObject
@@ -17,6 +22,7 @@ private slots:
     void truncateForAi_caps();
     void sanitizeTextForAi_keepsNormalText();
     void extractText_missingFile();
+    void extractPdf_onWorkerThreads();
     void extractMetadataContext_binaryFile();
     void extractMetadataContext_missingFile();
     void office_extractsText_data();
@@ -112,6 +118,49 @@ void TestDocumentParser::extractText_missingFile()
 {
     const QString out = DocumentParser::extractTextQString(QStringLiteral("/nonexistent/no_such_file.txt"));
     QVERIFY(out.trimmed().isEmpty());
+}
+
+/// The app extracts PDFs on pool threads, which have no event loop.
+void TestDocumentParser::extractPdf_onWorkerThreads()
+{
+    QTemporaryDir dir;
+    const QString p = dir.filePath(QStringLiteral("worker.pdf"));
+    const QByteArray content = "BT /F1 24 Tf 20 100 Td (Worker thread text) Tj ET";
+    const QList<QByteArray> objects{
+        "<</Type/Catalog/Pages 2 0 R>>",
+        "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+        "<</Type/Page/Parent 2 0 R/MediaBox[0 0 400 200]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>",
+        "<</Length " + QByteArray::number(content.size()) + ">>stream\n" + content + "\nendstream",
+        "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"};
+    QByteArray pdf = "%PDF-1.4\n";
+    QByteArray xref = "xref\n0 6\n0000000000 65535 f \n";
+    for (int i = 0; i < objects.size(); ++i) {
+        xref += QByteArray::number(pdf.size()).rightJustified(10, '0') + " 00000 n \n";
+        pdf += QByteArray::number(i + 1) + " 0 obj" + objects[i] + "endobj\n";
+    }
+    const QByteArray start = QByteArray::number(pdf.size());
+    pdf += xref + "trailer<</Size 6/Root 1 0 R>>\nstartxref\n" + start + "\n%%EOF\n";
+    QFile f(p);
+    QVERIFY(f.open(QIODevice::WriteOnly));
+    f.write(pdf);
+    f.close();
+
+    const QString expected = DocumentParser::extractPdfText(p);
+#if !defined(HAVE_QT_PDF) && !defined(HAVE_POPPLER_QT6)
+    QSKIP("built without PDF support");
+#endif
+    QCOMPARE(expected, QStringLiteral("Worker thread text"));
+
+    std::array<QString, 4> results;
+    std::vector<std::unique_ptr<QThread>> workers;
+    for (QString &result : results) {
+        workers.emplace_back(QThread::create([&result, &p]() { result = DocumentParser::extractPdfText(p); }));
+        workers.back()->start();
+    }
+    for (const auto &worker : workers)
+        worker->wait();
+    for (const QString &result : results)
+        QCOMPARE(result, expected);
 }
 
 void TestDocumentParser::extractMetadataContext_binaryFile()
