@@ -27,6 +27,8 @@ class TestDrawerClassifier : public QObject
 
 private slots:
     void picksDrawerByMeaningOfAllTags();
+    void everyTagCountsOnItsOwn();
+    void closestDrawersAreOrdered();
     void nothingToClassifyIsMisc();
     void savedPrototypesGiveSameScores();
     void restoreRejectsOtherModelOrDamage();
@@ -43,6 +45,33 @@ void TestDrawerClassifier::picksDrawerByMeaningOfAllTags()
              QStringLiteral("🔬 STEM與醫學專業"));
     QCOMPARE(c.bestDrawer(c.scores({QStringLiteral("機票"), QStringLiteral("飯店訂房"), QStringLiteral("行程")})),
              QStringLiteral("🏖️ 旅遊與生活票證"));
+}
+
+void TestDrawerClassifier::everyTagCountsOnItsOwn()
+{
+    DrawerClassifier c(SfDrawerCategoryLut::builtinDefault(), fakeEmbed);
+    QVERIFY(c.build());
+    const QString a = QStringLiteral("機票"), b = QStringLiteral("行程");
+    const QVector<float> text = c.scores({a + QLatin1Char(' ') + b}), sa = c.scores({a}), sb = c.scores({b});
+    const QVector<float> both = c.scores({a, QStringLiteral(" "), b}); // blank tags do not count
+    QCOMPARE(both.size(), text.size());
+    for (qsizetype d = 0; d < both.size(); ++d)
+        QVERIFY(std::abs(both[d] - (text[d] + (sa[d] + sb[d]) / 2 + std::max(sa[d], sb[d])) / 3) < 1e-5f);
+    QCOMPARE(c.scores({a, b}), c.scores({a, b})); // the second time from memory
+}
+
+void TestDrawerClassifier::closestDrawersAreOrdered()
+{
+    DrawerClassifier c(SfDrawerCategoryLut::builtinDefault(), fakeEmbed);
+    QVERIFY(c.build());
+    const QVector<float> scores = c.scores({QStringLiteral("機票"), QStringLiteral("飯店訂房")});
+    const QStringList closest = c.closestDrawers(scores, 3);
+    QCOMPARE(closest.size(), 3);
+    QCOMPARE(closest.first(), c.bestDrawer(scores));
+    for (int i = 1; i < 3; ++i)
+        QVERIFY(scores[c.drawers().indexOf(closest[i - 1])] >= scores[c.drawers().indexOf(closest[i])]);
+    QCOMPARE(c.closestDrawers(scores, 99).size(), c.drawers().size());
+    QVERIFY(c.closestDrawers({}, 3).isEmpty());
 }
 
 void TestDrawerClassifier::nothingToClassifyIsMisc()

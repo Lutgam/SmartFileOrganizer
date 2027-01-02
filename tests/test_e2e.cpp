@@ -13,6 +13,7 @@ private slots:
     void usesOnlyTestFolders();
     void handAssignedCategoryDecidesFolder();
     void everyCategoryCanBeAssigned();
+    void folderCanBeCorrectedBeforeArchiving();
     void draggedTagSurvivesClassification();
     void archiveAndUndoKeepEveryFile();
     void archiveLeavesCategorySettingsAlone();
@@ -137,6 +138,44 @@ void TestE2e::everyCategoryCanBeAssigned()
     m_app->reopen();
     QVERIFY(m_app->categories().contains(own));
     assignAll();
+}
+
+void TestE2e::folderCanBeCorrectedBeforeArchiving()
+{
+    addDocuments();
+    const QString changed = m_files[3];
+    const QString other = m_files[2];
+    m_app->giveClassification({{changed, kAi}, {other, kFinance}}, {kAi, kTravel, kSociety});
+    const QMap<QString, QByteArray> before = m_ws->documents();
+
+    // Cancelling keeps files and categories as they are, whatever was chosen in between.
+    QVERIFY(m_app->select({}));
+    m_app->expectArchiveDialog({{changed, kTravel}}, QMessageBox::Cancel);
+    QVERIFY(m_app->archive());
+    QCOMPARE(m_ws->documents(), before);
+    QCOMPARE(m_app->archiveFolder(changed), kAi);
+
+    // The dialog says where every file goes and offers the closest categories first.
+    QCOMPARE(m_app->shownFolders().size(), m_files.size());
+    for (const QString &file : std::as_const(m_files))
+        QCOMPARE(m_app->shownFolders().value(file), m_app->archiveFolder(file));
+    const QStringList offered = m_app->offeredDrawers().value(changed);
+    QCOMPARE(offered.mid(0, 4), QStringList({kAi, kTravel, kSociety, QString()}));
+    QCOMPARE(offered.size(), m_app->categories().size()); // all but the misc one, plus the separator
+    QCOMPARE(offered.count(kTravel), 1);
+
+    m_app->expectArchiveDialog({{changed, kTravel}});
+    QVERIFY(m_app->archive());
+    const QString moved = m_ws->path(kTravel + QLatin1Char('/') + QFileInfo(changed).fileName());
+    QVERIFY(QFile::exists(moved));
+    QVERIFY(QFile::exists(m_ws->path(kFinance + QLatin1Char('/') + QFileInfo(other).fileName())));
+    QCOMPARE(m_ws->documents().size(), before.size());
+
+    // The choice is remembered like one made with the assign button.
+    m_app->giveClassification({{moved, kAi}}, {kAi, kTravel, kSociety});
+    QCOMPARE(m_app->archiveFolder(moved), kTravel);
+    m_app->reopen();
+    QCOMPARE(m_app->archiveFolder(moved), kTravel);
 }
 
 void TestE2e::draggedTagSurvivesClassification()

@@ -3,6 +3,7 @@
 
 #include <QtTest/QtTest>
 #include <QApplication>
+#include <QComboBox>
 #include <QDialog>
 #include <QDirIterator>
 #include <QLabel>
@@ -84,7 +85,17 @@ public:
     {
         m_expected.append({text, button});
     }
-    void expectArchiveDialog() { expectDialog(QStringLiteral("實體歸檔規劃")); }
+    /// \a choices: file -> drawer picked from the list in the "move to" column.
+    void expectArchiveDialog(const QHash<QString, QString> &choices = {},
+                             QMessageBox::StandardButton button = QMessageBox::Ok)
+    {
+        m_archiveChoices = choices;
+        expectDialog(QStringLiteral("實體歸檔規劃"), button);
+    }
+    /// What the last archive dialog said before any choice: file -> folder.
+    QHash<QString, QString> shownFolders() const { return m_shownFolders; }
+    /// The drawers it offered for the files in choices, in order; an empty entry is the separator.
+    QHash<QString, QStringList> offeredDrawers() const { return m_offeredDrawers; }
     /// Announced dialogs that have not appeared.
     QStringList missingDialogs() const
     {
@@ -163,12 +174,14 @@ public:
     /// As the scan before an analysis does for file types it recognises by name.
     void giveSystemTag(const QString &file, const QString &tag) { m_window->tagManager.addTag(file, tag); }
     /// As if the embedding model had put each file in the given category.
-    void giveClassification(const QHash<QString, QString> &drawerOfFile)
+    void giveClassification(const QHash<QString, QString> &drawerOfFile, const QStringList &suggestions = {})
     {
         TagClusterWorkerResult result;
         result.newAiTagToDrawerKey = m_window->m_aiTagToDrawerKey;
-        for (auto it = drawerOfFile.begin(); it != drawerOfFile.end(); ++it)
+        for (auto it = drawerOfFile.begin(); it != drawerOfFile.end(); ++it) {
             result.tagSetToDrawer.insert(classificationKey(it.key()), it.value());
+            result.tagSetToSuggestions.insert(classificationKey(it.key()), suggestions);
+        }
         m_window->m_tagClusterSilent = true;
         m_window->applyTagClusterDrawerUi_commit(result);
     }
@@ -228,8 +241,11 @@ private:
         if (!m_expected.isEmpty() && text.contains(m_expected.first().first)) {
             const QMessageBox::StandardButton button = m_expected.takeFirst().second;
             auto *box = qobject_cast<QMessageBox *>(dialog);
-            if (!box)
-                dialog->accept();
+            if (!box) {
+                if (auto *files = dialog->findChild<QTreeWidget *>())
+                    useArchiveDialog(files);
+                button == QMessageBox::Ok ? dialog->accept() : dialog->reject();
+            }
             else if (QAbstractButton *b = box->button(button))
                 b->click();
             else
@@ -237,6 +253,31 @@ private:
             return;
         }
         fail(QStringLiteral("Unexpected dialog: ") + text, dialog);
+    }
+
+    void useArchiveDialog(QTreeWidget *files)
+    {
+        m_shownFolders.clear();
+        m_offeredDrawers.clear();
+        for (int i = 0; i < files->topLevelItemCount(); ++i) {
+            QTreeWidgetItem *item = files->topLevelItem(i);
+            const QString path = item->data(0, Qt::UserRole).toString();
+            m_shownFolders.insert(path, item->text(1));
+            if (!m_archiveChoices.contains(path))
+                continue;
+            emit files->itemClicked(item, 1);
+            auto *combo = files->viewport()->findChild<QComboBox *>();
+            const int index = combo ? combo->findData(m_archiveChoices.value(path)) : -1;
+            if (index < 0) {
+                QTest::qFail(qPrintable(QStringLiteral("Cannot choose a folder for ") + path), __FILE__, __LINE__);
+                return;
+            }
+            for (int k = 0; k < combo->count(); ++k)
+                m_offeredDrawers[path] << combo->itemData(k).toString();
+            combo->setCurrentIndex(index);
+            emit combo->activated(index);
+            QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete); // closes this list before the next
+        }
     }
 
     static void fail(const QString &message, QDialog *dialog)
@@ -248,6 +289,8 @@ private:
     QString m_workspace;
     bool m_hasEmbeddingModel;
     QTimer m_dialogTimer;
+    QHash<QString, QString> m_archiveChoices, m_shownFolders;
+    QHash<QString, QStringList> m_offeredDrawers;
     QList<QPair<QString, QMessageBox::StandardButton>> m_expected;
     std::unique_ptr<MainWindow> m_window;
 };

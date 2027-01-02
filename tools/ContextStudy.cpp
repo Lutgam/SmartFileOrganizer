@@ -151,9 +151,9 @@ int main(int argc, char **argv)
         printf("%-34s first %3d/%lld %5.1f%%\n", "no LLM: keywords, name", keywordName, (long long)cases.size(), 100.0 * keywordName / cases.size());
         printf("%-34s first %3d/%lld %5.1f%%\n", "no LLM: keywords, name+content", keyword, (long long)cases.size(), 100.0 * keyword / cases.size());
         run("no LLM: meaning, name", [](const Case &c) { return QStringList{c.name}; });
-        run("no LLM: meaning, name+content", [](const Case &c) { return QStringList{c.name, c.content}; });
+        run("no LLM: meaning, name+content", [](const Case &c) { return QStringList{c.name + QLatin1Char(' ') + c.content}; });
 
-        const auto base = run("LLM tags (v1.2.0)", tags);
+        const auto base = run("LLM tags", tags);
         run("LLM tags + name", [](const Case &c) { return c.tags + QStringList{c.name}; });
         if (folders) {
             run("LLM tags + folder", [](const Case &c) { return c.tags + QStringList{c.folder}; });
@@ -218,7 +218,7 @@ int main(int argc, char **argv)
             better += best[i].first && !base[i].first;
             worse += base[i].first && !best[i].first;
         }
-        printf("examples x1 against v1.2.0: %d files better, %d worse\n", better, worse);
+        printf("examples x1 against tags alone: %d files better, %d worse\n", better, worse);
     }
     return 0;
 }
